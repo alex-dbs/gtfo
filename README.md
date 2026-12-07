@@ -2,6 +2,20 @@
 
 GTFO is a Traefik middleware that blocks an IP address after repeated scan requests.
 
+## Install from the Traefik Plugin Catalog
+
+Until the [Traefik Plugin Catalog](https://plugins.traefik.io/plugins) lists a GTFO release, [use a local checkout](#install-from-a-local-checkout).
+
+For a catalog release tagged `v0.1.0`, add this to Traefik's static configuration (`traefik.yml`):
+
+```yaml
+experimental:
+  plugins:
+    gtfo: { moduleName: github.com/alex-dbs/gtfo, version: v0.1.0 }
+```
+
+If you already have an `experimental.localPlugins.gtfo` entry, remove it. Restart Traefik to download the tagged version. You do not need to copy or mount the source. The [router and middleware configuration](#configure-and-attach-the-middleware) stays the same.
+
 ## Install from a local checkout
 
 Place this checkout at `plugins-local/src/github.com/alex-dbs/gtfo` under Traefik's working directory. For the official Docker image, mount it at `/plugins-local/src/github.com/alex-dbs/gtfo`.
@@ -76,4 +90,18 @@ GTFO looks for the client IP in this order:
 
 A missing, blank, or invalid address falls through to the next source. Configure your edge proxy to overwrite client-supplied IP headers. Accept forwarded headers only from trusted proxies using Traefik's `forwardedHeaders.trustedIPs`. If clients can reach Traefik directly, do not use a custom header they can set themselves.
 
-Only matching requests create or increase request history. State is in memory and shared by routers that use the same named middleware in one process. Different middleware names and different processes have separate state. A restart clears the state.
+GTFO checks for an active ban before it evaluates path rules. Only matching requests create scan history. Within one Traefik process, routers that use the same named middleware share scan history and bans across requests. Each replica keeps its own state. Restarting Traefik clears it.
+
+All middleware names share a limit of 65,536 tracking slots per process. A ban needs one slot. Pending scans use slots for their timestamps. If GTFO cannot record a matching request within the limit, it returns HTTP 403 for that request only. It keeps existing bans and continues to pass nonmatching requests from unblocked IPs. Expired state frees space as requests arrive.
+
+To test state across requests and a container restart, run `sh tests/docker-state.sh` from the checkout. The test requires Docker and `curl`.
+
+## Publish a catalog release
+
+The [catalog](https://plugins.traefik.io/create) discovers public GitHub repositories that are not forks. To publish the first release:
+
+1. Add the `traefik-plugin` topic to the GitHub repository.
+2. Tag the release commit `v0.1.0`. It must contain `go.mod` and `.traefik.yml` at the repository root.
+3. Push the tag to GitHub.
+
+The catalog checks GitHub once a day. Wait for the tag to appear in the catalog before using it in Traefik.

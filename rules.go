@@ -20,40 +20,49 @@ var builtinScanRules = map[string]*regexp.Regexp{
 	"config-backup":    regexp.MustCompile(`^/web\.config` + backupSuffix + `$`),
 }
 
-type scanRules []*regexp.Regexp
+type scanRules struct {
+	patterns     []*regexp.Regexp
+	builtinCount int
+}
 
 func newScanRules(patterns, disabledBuiltins []string) (scanRules, error) {
 	disabled := make(map[string]bool, len(disabledBuiltins))
 	for _, id := range disabledBuiltins {
 		if _, ok := builtinScanRules[id]; !ok {
-			return nil, fmt.Errorf("disabledBuiltins: unknown built-in ID %q", id)
+			return scanRules{}, fmt.Errorf("disabledBuiltins: unknown built-in ID %q", id)
 		}
 		disabled[id] = true
 	}
 
-	rules := make(scanRules, 0, len(builtinScanRules)+len(patterns))
+	rules := scanRules{patterns: make([]*regexp.Regexp, 0, len(builtinScanRules)+len(patterns))}
 	for id, pattern := range builtinScanRules {
 		if !disabled[id] {
-			rules = append(rules, pattern)
+			rules.patterns = append(rules.patterns, pattern)
 		}
 	}
+	rules.builtinCount = len(rules.patterns)
 
 	for _, pattern := range patterns {
 		if strings.TrimSpace(pattern) == "" {
-			return nil, fmt.Errorf("rules: pattern %q must not be empty or whitespace-only", pattern)
+			return scanRules{}, fmt.Errorf("rules: pattern %q must not be empty or whitespace-only", pattern)
 		}
 		compiled, err := regexp.Compile(pattern)
 		if err != nil {
-			return nil, fmt.Errorf("rules: invalid pattern %q: %w", pattern, err)
+			return scanRules{}, fmt.Errorf("rules: invalid pattern %q: %w", pattern, err)
 		}
-		rules = append(rules, compiled)
+		rules.patterns = append(rules.patterns, compiled)
 	}
 
 	return rules, nil
 }
 
 func (rules scanRules) isScan(path string) bool {
-	for _, pattern := range rules {
+	patterns := rules.patterns
+	// Only built-ins require one of these literals. Custom rules can match any path.
+	if !strings.Contains(path, ".env") && !strings.HasPrefix(path, "/.") && !strings.HasPrefix(path, "/web.config") {
+		patterns = patterns[rules.builtinCount:]
+	}
+	for _, pattern := range patterns {
 		if pattern.MatchString(path) {
 			return true
 		}

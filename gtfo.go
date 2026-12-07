@@ -11,7 +11,20 @@ import (
 	"time"
 )
 
+var forbiddenBody = []byte("Forbidden\n")
+
 const forwardedFor = "X-Forwarded-For"
+
+func writeForbidden(w http.ResponseWriter) {
+	header := w.Header()
+	// Use one allocation, but keep appending to either header from changing the other.
+	values := [2]string{"text/plain; charset=utf-8", "nosniff"}
+	header["Content-Type"] = values[:1:1]
+	header["X-Content-Type-Options"] = values[1:]
+	delete(header, "Content-Length")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write(forbiddenBody)
+}
 
 // Config sets the scan policy and the optional client IP header.
 type Config struct {
@@ -90,11 +103,11 @@ func positiveDuration(name, value string) (time.Duration, error) {
 
 func (m *middleware) clientIP(r *http.Request) (netip.Addr, error) {
 	for _, header := range m.ipHeaders {
-		value := r.Header.Get(header)
-		if value == "" {
+		values := r.Header[header]
+		if len(values) == 0 || values[0] == "" {
 			continue
 		}
-
+		value := values[0]
 		if header == forwardedFor {
 			value, _, _ = strings.Cut(value, ",")
 		}
@@ -113,10 +126,23 @@ func (m *middleware) clientIP(r *http.Request) (netip.Addr, error) {
 }
 
 func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	ip, err := m.clientIP(r)
-	if err == nil && m.blocked(ip.Unmap(), m.rules.isScan(r.URL.Path)) {
-		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+	hasEntries := m.tracker.hasEntries()
+	if !hasEntries && !m.rules.isScan(r.URL.Path) {
+		m.next.ServeHTTP(w, r)
 		return
+	}
+
+	if ip, err := m.clientIP(r); err == nil {
+		key := clientKey{m.name, ip.Unmap()}
+		if hasEntries && m.tracker.isBlocked(key) {
+			writeForbidden(w)
+			return
+		}
+		// With an empty tracker, the path already matched above.
+		if (!hasEntries || m.rules.isScan(r.URL.Path)) && m.recordScan(key) {
+			writeForbidden(w)
+			return
+		}
 	}
 
 	m.next.ServeHTTP(w, r)

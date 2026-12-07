@@ -20,7 +20,7 @@ func testHandler(t *testing.T, cfg *Config, name string, now func() time.Time, c
 		t.Fatalf("New: %v", err)
 	}
 	if now != nil {
-		h.(*middleware).tracker = newTracker(now)
+		h.(*middleware).tracker = newTrackerWithLimit(now, trackerStateLimit)
 	}
 	return h
 }
@@ -281,7 +281,7 @@ func TestClientsAndNamedRoutersShareExpectedState(t *testing.T) {
 	cfg := &Config{Threshold: 2, Window: "1m", BlockDuration: "1m"}
 	var calls atomic.Int32
 	oldTracker := sharedTracker
-	sharedTracker = newTracker(time.Now)
+	sharedTracker = newTracker()
 	defer func() { sharedTracker = oldTracker }()
 	first := testHandler(t, cfg, "shared-name", nil, &calls)
 	second := testHandler(t, cfg, "shared-name", nil, &calls)
@@ -472,5 +472,48 @@ func TestConcurrentBurstBlocksAfterThreshold(t *testing.T) {
 	}
 	if got := calls.Load(); got != threshold-1 {
 		t.Fatalf("next handler calls = %d, want %d", got, threshold-1)
+	}
+}
+
+func TestForbiddenResponseHeadersAndIsolation(t *testing.T) {
+	var calls atomic.Int32
+	h := testHandler(t, &Config{Threshold: 1, Window: "1m", BlockDuration: "1m"}, "forbidden", time.Now, &calls)
+
+	request := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Length", "999")
+		w.Header().Set("Content-Encoding", "gzip")
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/.env", nil))
+		return w
+	}
+
+	first := request()
+	if first.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", first.Code, http.StatusForbidden)
+	}
+	if got := first.Body.String(); got != "Forbidden\n" {
+		t.Fatalf("body = %q, want %q", got, "Forbidden\n")
+	}
+	if got := first.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Errorf("Content-Type = %q", got)
+	}
+	if got := first.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q", got)
+	}
+	if got := first.Header().Get("Content-Length"); got != "" {
+		t.Errorf("Content-Length = %q, want removed", got)
+	}
+	if got := first.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Errorf("Content-Encoding = %q, want preserved", got)
+	}
+
+	second := request()
+	first.Header()["Content-Type"][0] = "changed"
+	first.Header()["X-Content-Type-Options"][0] = "changed"
+	if got := second.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Errorf("second Content-Type = %q", got)
+	}
+	if got := second.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("second X-Content-Type-Options = %q", got)
 	}
 }
