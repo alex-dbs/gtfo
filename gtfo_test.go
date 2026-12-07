@@ -1,0 +1,519 @@
+package gtfo
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func testHandler(t *testing.T, cfg *Config, name string, now func() time.Time, calls *atomic.Int32) http.Handler {
+	t.Helper()
+	h, err := New(context.Background(), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}), cfg, name)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if now != nil {
+		h.(*middleware).tracker = newTrackerWithLimit(now, trackerStateLimit)
+	}
+	return h
+}
+
+func testRequest(h http.Handler, path, remote string, headers map[string]string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodGet, "http://example.test"+path, nil)
+	r.RemoteAddr = remote
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func requireStatus(t *testing.T, got, want int, label string) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s status = %d, want %d", label, got, want)
+	}
+}
+
+func TestDefaultThresholdBlocksForFixed24Hours(t *testing.T) {
+	now := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	var calls atomic.Int32
+	h := testHandler(t, CreateConfig(), "default-expiry", func() time.Time { return now }, &calls)
+	for i := 0; i < 4; i++ {
+		if got := testRequest(h, "/prod.env", "192.0.2.1:1000", nil).Code; got != http.StatusNoContent {
+			t.Fatalf("request %d status = %d", i+1, got)
+		}
+	}
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.1:2000", nil).Code, http.StatusForbidden, "threshold request")
+	now = now.Add(24*time.Hour - time.Nanosecond)
+	requireStatus(t, testRequest(h, "/health", "192.0.2.1:3000", nil).Code, http.StatusForbidden, "status before expiry")
+	now = now.Add(time.Nanosecond)
+	requireStatus(t, testRequest(h, "/health", "192.0.2.1:4000", nil).Code, http.StatusNoContent, "status at expiry")
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("next handler calls = %d, want 5", got)
+	}
+}
+
+func TestScanSuffixesAndQueryMatching(t *testing.T) {
+	var calls atomic.Int32
+	h := testHandler(t, &Config{Threshold: 2, Window: "1m", BlockDuration: "1m"}, "suffixes", time.Now, &calls)
+	requireStatus(t, testRequest(h, "/prod%2eenv?download=1", "192.0.2.2:1", nil).Code, http.StatusNoContent, "first matching request")
+	for _, path := range []string{"/env", "/prod.envx", "/prod.ENV", "/prod.env.vaultx", "/prod.env/", "/prod.txt?next=.env"} {
+		if got := testRequest(h, path, "192.0.2.2:1", nil).Code; got != http.StatusNoContent {
+			t.Errorf("non-matching path %q status = %d", path, got)
+		}
+	}
+	requireStatus(t, testRequest(h, "/prod.env.vault?x=.txt", "192.0.2.2:1", nil).Code, http.StatusForbidden, "second matching request")
+	requireStatus(t, testRequest(h, "/.env", "192.0.2.3:1", nil).Code, http.StatusNoContent, "matching path on independent client")
+	if calls.Load() != 8 {
+		t.Fatalf("next handler calls = %d, want 8", calls.Load())
+	}
+}
+
+func TestRulesMatchDecodedPathAndIgnoreQuery(t *testing.T) {
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	cfg.Rules = []string{`^/exports/[0-9]+/`}
+	h := testHandler(t, cfg, "regex-rules", time.Now, &calls)
+
+	requireStatus(t, testRequest(h, "/exports%2f123/reports/archive?download=1", "192.0.2.50:1", nil).Code, http.StatusForbidden, "decoded regex path beyond suffix")
+	requireStatus(t, testRequest(h, "/exports/abc/report?next=/exports/123/", "192.0.2.51:1", nil).Code, http.StatusNoContent, "regex mismatch despite matching query")
+	requireStatus(t, testRequest(h, "/prod.env?download=1", "192.0.2.52:1", nil).Code, http.StatusForbidden, "still-active builtin")
+}
+
+func TestConservativeBuiltinBoundaries(t *testing.T) {
+	tests := []struct {
+		path string
+		want int
+	}{
+		{"/prod.env", http.StatusForbidden},
+		{"/app/.env.production.local", http.StatusForbidden},
+		{"/.env.php.bak", http.StatusForbidden},
+		{"/.env_bak", http.StatusForbidden},
+		{"/.env~", http.StatusForbidden},
+		{"/.env.vault", http.StatusForbidden},
+		{"/.git/HEAD", http.StatusForbidden},
+		{"/.git/config", http.StatusForbidden},
+		{"/.git/index", http.StatusForbidden},
+		{"/.git/logs/HEAD", http.StatusForbidden},
+		{"/.git/packed-refs", http.StatusForbidden},
+		{"/.git/COMMIT_EDITMSG", http.StatusForbidden},
+		{"/.aws/credentials", http.StatusForbidden},
+		{"/.ssh/id_rsa", http.StatusForbidden},
+		{"/.ssh/id_dsa", http.StatusForbidden},
+		{"/.ssh/id_ecdsa", http.StatusForbidden},
+		{"/.ssh/id_ed25519", http.StatusForbidden},
+		{"/.ssh/id_dsa.bak", http.StatusForbidden},
+		{"/.git-credentials", http.StatusForbidden},
+		{"/.netrc", http.StatusForbidden},
+		{"/.pgpass", http.StatusForbidden},
+		{"/.htpasswd", http.StatusForbidden},
+		{"/.aws/credentials.bak", http.StatusForbidden},
+		{"/web.config.bak", http.StatusForbidden},
+		{"/web.config~", http.StatusForbidden},
+		{"/.env.example", http.StatusNoContent},
+		{"/.env.sample", http.StatusNoContent},
+		{"/.env.template", http.StatusNoContent},
+		{"/.env.js", http.StatusNoContent},
+		{"/.env.php", http.StatusNoContent},
+		{"/assets/app.js", http.StatusNoContent},
+		{"/config/database.yml", http.StatusNoContent},
+		{"/.git/objects/ab/cdef", http.StatusNoContent},
+		{"/.git", http.StatusNoContent},
+		{"/app/.git/HEAD", http.StatusNoContent},
+		{"/app/.aws/credentials", http.StatusNoContent},
+		{"/app/.netrc", http.StatusNoContent},
+		{"/.ssh/id_rsa.pub", http.StatusNoContent},
+		{"/.aws/config", http.StatusNoContent},
+		{"/wp-config.php", http.StatusNoContent},
+		{"/wp-config.php.bak", http.StatusNoContent},
+		{"/web.config", http.StatusNoContent},
+		{"/wp-config.php.txt", http.StatusNoContent},
+		{"/web.config.txt", http.StatusNoContent},
+		{"/.env/", http.StatusNoContent},
+	}
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	h := testHandler(t, cfg, "builtin-boundaries", time.Now, &calls)
+
+	for i, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			got := testRequest(h, tc.path, fmt.Sprintf("192.0.2.%d:1", i+1), nil).Code
+			requireStatus(t, got, tc.want, tc.path)
+		})
+	}
+}
+
+func TestEachBuiltinCanBeDisabledIndependently(t *testing.T) {
+	tests := []struct {
+		id, path, otherPath string
+	}{
+		{".env", "/app/.env.production.local", "/.env.vault"},
+		{".env.vault", "/prod.env.vault", "/prod.env"},
+		{"git-metadata", "/.git/HEAD", "/prod.env"},
+		{"credential-files", "/.aws/credentials", "/prod.env"},
+		{"config-backup", "/web.config.bak", "/prod.env"},
+	}
+	for i, tc := range tests {
+		t.Run(tc.id, func(t *testing.T) {
+			cfg := CreateConfig()
+			cfg.Threshold = 1
+			cfg.DisabledBuiltins = []string{tc.id}
+			h := testHandler(t, cfg, "disable-"+tc.id, time.Now, &atomic.Int32{})
+			requireStatus(t, testRequest(h, tc.path, fmt.Sprintf("192.0.2.%d:1", i+100), nil).Code, http.StatusNoContent, "disabled "+tc.id)
+			requireStatus(t, testRequest(h, tc.otherPath, fmt.Sprintf("192.0.2.%d:1", i+110), nil).Code, http.StatusForbidden, "independent builtin")
+		})
+	}
+}
+
+func TestDisabledBuiltinsAreIndependent(t *testing.T) {
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	cfg.DisabledBuiltins = []string{".env"}
+	h := testHandler(t, cfg, "disabled-env", time.Now, &calls)
+
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.53:1", nil).Code, http.StatusNoContent, "disabled .env")
+	requireStatus(t, testRequest(h, "/prod.env.vault", "192.0.2.54:1", nil).Code, http.StatusForbidden, "active .env.vault")
+}
+
+func TestDisabledBuiltinDoesNotDisableMatchingRule(t *testing.T) {
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	cfg.Rules = []string{`\.env$`}
+	cfg.DisabledBuiltins = []string{".env"}
+	h := testHandler(t, cfg, "disabled-builtin-rule", time.Now, &calls)
+
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.55:1", nil).Code, http.StatusForbidden, "custom rule still matches")
+}
+
+func TestDisablingAllBuiltinsDoesNotChangeDefaultMiddleware(t *testing.T) {
+	var disabledCalls, defaultCalls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	cfg.DisabledBuiltins = []string{".env", ".env.vault", "git-metadata", "credential-files", "config-backup"}
+	disabled := testHandler(t, cfg, "disabled-builtins", time.Now, &disabledCalls)
+
+	baselineConfig := CreateConfig()
+	baselineConfig.Threshold = 1
+	baseline := testHandler(t, baselineConfig, "default-builtins", time.Now, &defaultCalls)
+
+	requireStatus(t, testRequest(disabled, "/prod.env", "192.0.2.56:1", nil).Code, http.StatusNoContent, "disabled .env")
+	requireStatus(t, testRequest(disabled, "/prod.env.vault", "192.0.2.57:1", nil).Code, http.StatusNoContent, "disabled .env.vault")
+	requireStatus(t, testRequest(disabled, "/.git/HEAD", "192.0.2.60:1", nil).Code, http.StatusNoContent, "disabled git-metadata")
+	requireStatus(t, testRequest(disabled, "/.aws/credentials", "192.0.2.61:1", nil).Code, http.StatusNoContent, "disabled credential-files")
+	requireStatus(t, testRequest(disabled, "/web.config.bak", "192.0.2.62:1", nil).Code, http.StatusNoContent, "disabled config-backup")
+	requireStatus(t, testRequest(baseline, "/prod.env", "192.0.2.58:1", nil).Code, http.StatusForbidden, "default .env")
+	requireStatus(t, testRequest(baseline, "/prod.env.vault", "192.0.2.59:1", nil).Code, http.StatusForbidden, "default .env.vault")
+	requireStatus(t, testRequest(baseline, "/.git/HEAD", "192.0.2.63:1", nil).Code, http.StatusForbidden, "default git-metadata")
+	requireStatus(t, testRequest(baseline, "/.aws/credentials", "192.0.2.64:1", nil).Code, http.StatusForbidden, "default credential-files")
+	requireStatus(t, testRequest(baseline, "/web.config.bak", "192.0.2.65:1", nil).Code, http.StatusForbidden, "default config-backup")
+	if got := disabledCalls.Load(); got != 5 {
+		t.Fatalf("disabled middleware handler calls = %d, want 5", got)
+	}
+	if got := defaultCalls.Load(); got != 0 {
+		t.Fatalf("default middleware handler calls = %d, want 0", got)
+	}
+}
+
+func TestOverlappingBuiltinAndRuleCountOnce(t *testing.T) {
+	var calls atomic.Int32
+	cfg := &Config{
+		Threshold:     2,
+		Window:        "1m",
+		BlockDuration: "1m",
+		Rules:         []string{`\.env$`},
+	}
+	h := testHandler(t, cfg, "overlapping-rules", time.Now, &calls)
+
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.54:1", nil).Code, http.StatusNoContent, "first overlapping match")
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.54:1", nil).Code, http.StatusForbidden, "second overlapping match")
+}
+
+func TestInvalidRuleConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*Config)
+	}{
+		{"blank rule", func(cfg *Config) { cfg.Rules = []string{""} }},
+		{"whitespace rule", func(cfg *Config) { cfg.Rules = []string{" \t "} }},
+		{"malformed rule", func(cfg *Config) { cfg.Rules = []string{"["} }},
+		{"unknown builtin", func(cfg *Config) { cfg.DisabledBuiltins = []string{".secret"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := CreateConfig()
+			tc.configure(cfg)
+			if _, err := New(context.Background(), http.NotFoundHandler(), cfg, "invalid-rule"); err == nil {
+				t.Errorf("New accepted invalid rule configuration: %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestRollingWindowBoundaryRetainsLaterEvents(t *testing.T) {
+	now := time.Date(2025, 2, 3, 4, 5, 6, 0, time.UTC)
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 3
+	h := testHandler(t, cfg, "rolling", func() time.Time { return now }, &calls)
+	request := func() int { return testRequest(h, "/x.env", "192.0.2.4:1", nil).Code }
+	requireStatus(t, request(), http.StatusNoContent, "first event")
+	now = now.Add(2 * time.Second)
+	requireStatus(t, request(), http.StatusNoContent, "second event")
+	now = now.Add(time.Hour - 2*time.Second)
+	requireStatus(t, request(), http.StatusNoContent, "event at exact window boundary")
+	now = now.Add(time.Second)
+	requireStatus(t, request(), http.StatusForbidden, "threshold request")
+}
+
+func TestClientsAndNamedRoutersShareExpectedState(t *testing.T) {
+	cfg := &Config{Threshold: 2, Window: "1m", BlockDuration: "1m"}
+	var calls atomic.Int32
+	oldTracker := sharedTracker
+	sharedTracker = newTracker()
+	defer func() { sharedTracker = oldTracker }()
+	first := testHandler(t, cfg, "shared-name", nil, &calls)
+	second := testHandler(t, cfg, "shared-name", nil, &calls)
+	separate := testHandler(t, cfg, "another-name", nil, &calls)
+	requireStatus(t, testRequest(first, "/x.env", "192.0.2.10:1", nil).Code, http.StatusNoContent, "first client request")
+	requireStatus(t, testRequest(first, "/x.env", "192.0.2.11:1", nil).Code, http.StatusNoContent, "independent client request")
+	requireStatus(t, testRequest(second, "/x.env", "192.0.2.10:2", nil).Code, http.StatusForbidden, "same-name router request")
+	requireStatus(t, testRequest(second, "/health", "192.0.2.11:2", nil).Code, http.StatusNoContent, "other client request")
+	requireStatus(t, testRequest(separate, "/health", "192.0.2.10:3", nil).Code, http.StatusNoContent, "separately named middleware request")
+}
+
+func TestClientIPFallbackOrder(t *testing.T) {
+	tests := []struct {
+		name        string
+		ipHeader    string
+		headers     map[string]string
+		remote      string
+		retryRemote string
+		blocked     string
+		free        []string
+	}{
+		{
+			name:     "custom header wins",
+			ipHeader: "X-Real-IP",
+			headers: map[string]string{
+				"X-Real-IP":       "198.51.100.1",
+				"X-Forwarded-For": "198.51.100.2",
+			},
+			remote:  "192.0.2.1:1000",
+			blocked: "198.51.100.1",
+			free:    []string{"198.51.100.2", "192.0.2.1"},
+		},
+		{
+			name:    "unset custom header uses XFF leftmost",
+			headers: map[string]string{"X-Forwarded-For": " 198.51.100.3 , 198.51.100.4 "},
+			remote:  "192.0.2.2:1000",
+			blocked: "198.51.100.3",
+			free:    []string{"198.51.100.4", "192.0.2.2"},
+		},
+		{
+			name:     "absent custom header uses XFF",
+			ipHeader: "X-Real-IP",
+			headers:  map[string]string{"X-Forwarded-For": "198.51.100.5, 198.51.100.6"},
+			remote:   "192.0.2.3:1000",
+			blocked:  "198.51.100.5",
+			free:     []string{"198.51.100.6", "192.0.2.3"},
+		},
+		{
+			name:     "blank custom header uses XFF",
+			ipHeader: "X-Real-IP",
+			headers: map[string]string{
+				"X-Real-IP":       "  ",
+				"X-Forwarded-For": "198.51.100.7, 198.51.100.8",
+			},
+			remote:  "192.0.2.4:1000",
+			blocked: "198.51.100.7",
+			free:    []string{"198.51.100.8", "192.0.2.4"},
+		},
+		{
+			name:     "invalid custom header uses XFF",
+			ipHeader: "X-Real-IP",
+			headers: map[string]string{
+				"X-Real-IP":       "not-an-ip",
+				"X-Forwarded-For": "198.51.100.9, 198.51.100.10",
+			},
+			remote:  "192.0.2.5:1000",
+			blocked: "198.51.100.9",
+			free:    []string{"198.51.100.10", "192.0.2.5"},
+		},
+		{
+			name:    "default XFF uses leftmost",
+			headers: map[string]string{"X-Forwarded-For": " 198.51.100.11 , 198.51.100.12 "},
+			remote:  "192.0.2.6:1000",
+			blocked: "198.51.100.11",
+			free:    []string{"198.51.100.12", "192.0.2.6"},
+		},
+		{
+			name:     "lowercase XFF uses leftmost",
+			ipHeader: "x-forwarded-for",
+			headers:  map[string]string{"X-Forwarded-For": " 198.51.100.13 , 198.51.100.14 "},
+			remote:   "192.0.2.7:1000",
+			blocked:  "198.51.100.13",
+			free:     []string{"198.51.100.14", "192.0.2.7"},
+		},
+		{
+			name:     "mixed-case XFF uses leftmost",
+			ipHeader: "X-FoRwArDeD-FoR",
+			headers:  map[string]string{"X-Forwarded-For": " 198.51.100.15 , 198.51.100.16 "},
+			remote:   "192.0.2.8:1000",
+			blocked:  "198.51.100.15",
+			free:     []string{"198.51.100.16", "192.0.2.8"},
+		},
+		{
+			name:     "empty XFF uses peer",
+			ipHeader: "X-Forwarded-For",
+			headers:  map[string]string{"X-Forwarded-For": "  "},
+			remote:   "192.0.2.9:1000",
+			blocked:  "192.0.2.9",
+			free:     []string{"198.51.100.17"},
+		},
+		{
+			name:     "malformed XFF uses peer",
+			ipHeader: "X-Forwarded-For",
+			headers:  map[string]string{"X-Forwarded-For": "not-an-ip, 198.51.100.18"},
+			remote:   "192.0.2.10:1000",
+			blocked:  "192.0.2.10",
+			free:     []string{"198.51.100.18"},
+		},
+		{
+			name:        "IPv6 peer ports do not change the client",
+			remote:      "[2001:db8::1]:1000",
+			retryRemote: "[2001:db8::1]:2000",
+			blocked:     "2001:db8::1",
+			free:        []string{"2001:db8::2"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			cfg := &Config{Threshold: 2, Window: "1m", BlockDuration: "1m", IPHeader: tt.ipHeader}
+			h := testHandler(t, cfg, "client-ip", time.Now, &calls)
+			retryRemote := tt.retryRemote
+			if retryRemote == "" {
+				retryRemote = tt.remote
+			}
+			requireStatus(t, testRequest(h, "/x.env", tt.remote, tt.headers).Code, http.StatusNoContent, "first scan")
+			requireStatus(t, testRequest(h, "/x.env", retryRemote, tt.headers).Code, http.StatusForbidden, "second scan")
+			requireStatus(t, testRequest(h, "/health", tt.blocked, nil).Code, http.StatusForbidden, "blocked client "+tt.blocked)
+			for _, ip := range tt.free {
+				requireStatus(t, testRequest(h, "/health", ip, nil).Code, http.StatusNoContent, "free client "+ip)
+			}
+		})
+	}
+}
+
+func TestPositiveNonDefaultConfigurationAndValidation(t *testing.T) {
+	cfg := &Config{Threshold: 2, Window: "7s", BlockDuration: "3m"}
+	var calls atomic.Int32
+	now := time.Now()
+	h := testHandler(t, cfg, "non-default", func() time.Time { return now }, &calls)
+	requireStatus(t, testRequest(h, "/x.env", "192.0.2.30:1", nil).Code, http.StatusNoContent, "first scan")
+	now = now.Add(7 * time.Second)
+	requireStatus(t, testRequest(h, "/x.env", "192.0.2.30:1", nil).Code, http.StatusNoContent, "first scan after the configured window")
+	requireStatus(t, testRequest(h, "/x.env", "192.0.2.30:1", nil).Code, http.StatusForbidden, "configured threshold request")
+	now = now.Add(3*time.Minute - time.Nanosecond)
+	requireStatus(t, testRequest(h, "/x.env", "192.0.2.30:1", nil).Code, http.StatusForbidden, "request before configured ban expiry")
+	now = now.Add(time.Nanosecond)
+	requireStatus(t, testRequest(h, "/health", "192.0.2.30:1", nil).Code, http.StatusNoContent, "status at configured ban expiry")
+	for _, bad := range []*Config{
+		{Threshold: 0, Window: "1s", BlockDuration: "1s"},
+		{Threshold: -1, Window: "1s", BlockDuration: "1s"},
+		{Threshold: 1, Window: "0s", BlockDuration: "1s"},
+		{Threshold: 1, Window: "bad", BlockDuration: "1s"},
+		{Threshold: 1, Window: "1s", BlockDuration: "-1s"},
+		{Threshold: 1, Window: "1s", BlockDuration: "bad"},
+	} {
+		if _, err := New(context.Background(), http.NotFoundHandler(), bad, "invalid"); err == nil {
+			t.Errorf("New accepted invalid configuration: %+v", bad)
+		}
+	}
+}
+
+func TestConcurrentBurstBlocksAfterThreshold(t *testing.T) {
+	const threshold, burst = 8, 32
+	var calls atomic.Int32
+	h := testHandler(t, &Config{Threshold: threshold, Window: "1m", BlockDuration: "1m"}, "burst", time.Now, &calls)
+	start := make(chan struct{})
+	statuses := make(chan int, burst)
+	for i := 0; i < burst; i++ {
+		go func() {
+			<-start
+			statuses <- testRequest(h, "/x.env", "192.0.2.40:1", nil).Code
+		}()
+	}
+	close(start)
+	blocked := 0
+	for i := 0; i < burst; i++ {
+		status := <-statuses
+		if status == http.StatusForbidden {
+			blocked++
+		} else if status != http.StatusNoContent {
+			t.Errorf("unexpected status %d", status)
+		}
+	}
+	if want := burst - (threshold - 1); blocked != want {
+		t.Fatalf("blocked requests = %d, want %d", blocked, want)
+	}
+	if got := calls.Load(); got != threshold-1 {
+		t.Fatalf("next handler calls = %d, want %d", got, threshold-1)
+	}
+}
+
+func TestForbiddenResponseHeadersAndIsolation(t *testing.T) {
+	var calls atomic.Int32
+	h := testHandler(t, &Config{Threshold: 1, Window: "1m", BlockDuration: "1m"}, "forbidden", time.Now, &calls)
+
+	request := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Length", "999")
+		w.Header().Set("Content-Encoding", "gzip")
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/.env", nil))
+		return w
+	}
+
+	first := request()
+	if first.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", first.Code, http.StatusForbidden)
+	}
+	if got := first.Body.String(); got != "Forbidden\n" {
+		t.Fatalf("body = %q, want %q", got, "Forbidden\n")
+	}
+	if got := first.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Errorf("Content-Type = %q", got)
+	}
+	if got := first.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q", got)
+	}
+	if got := first.Header().Get("Content-Length"); got != "" {
+		t.Errorf("Content-Length = %q, want removed", got)
+	}
+	if got := first.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Errorf("Content-Encoding = %q, want preserved", got)
+	}
+
+	second := request()
+	first.Header()["Content-Type"][0] = "changed"
+	first.Header()["X-Content-Type-Options"][0] = "changed"
+	if got := second.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Errorf("second Content-Type = %q", got)
+	}
+	if got := second.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("second X-Content-Type-Options = %q", got)
+	}
+}

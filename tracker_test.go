@@ -1,0 +1,197 @@
+package gtfo
+
+import (
+	"net/http"
+	"net/netip"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func newTrackerWithLimit(now func() time.Time, limit int) *tracker {
+	start := now()
+	return &tracker{
+		limit:   limit,
+		elapsed: func() time.Duration { return now().Sub(start) },
+	}
+}
+
+func testKey(name string, last byte) clientKey {
+	return clientKey{name, netip.AddrFrom4([4]byte{192, 0, 2, last})}
+}
+
+func testMiddleware(tr *tracker, threshold int, window, blockDuration time.Duration) *middleware {
+	return &middleware{tracker: tr, threshold: threshold, window: window, blockDuration: blockDuration}
+}
+
+func TestTrackerCardinalityPressureAndExpiry(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tr := newTrackerWithLimit(func() time.Time { return now }, 32)
+	m := testMiddleware(tr, 100, time.Hour, time.Hour)
+
+	for i := 1; i <= 32; i++ {
+		if m.recordScan(testKey("clients", byte(i))) {
+			t.Fatalf("client %d was rejected before capacity", i)
+		}
+	}
+	if !m.recordScan(testKey("clients", 33)) {
+		t.Fatal("matching scan at capacity was not rejected")
+	}
+	if tr.used != 32 {
+		t.Fatalf("overflow changed used slots to %d, want 32", tr.used)
+	}
+
+	now = now.Add(time.Hour)
+	fresh := testKey("new-policy", 34)
+	if m.recordScan(fresh) {
+		t.Fatal("new client was rejected at exact expiry")
+	}
+	// Ordinary traffic drains the expired backlog without one request doing it all.
+	for range 32 {
+		if tr.isBlocked(fresh) {
+			t.Fatal("one scan became a ban during cleanup")
+		}
+	}
+	if tr.used != 1 {
+		t.Fatalf("used slots after expiry and recovery = %d, want 1", tr.used)
+	}
+	if len(tr.groups) != 1 {
+		t.Fatal("expired middleware retained its client map")
+	}
+}
+
+func TestTrackerBoundsHistoryForHugeThreshold(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	tr := newTrackerWithLimit(func() time.Time { return now }, 64)
+	m := testMiddleware(tr, 1<<30, time.Hour, time.Hour)
+	key := testKey("hot", 1)
+
+	for i := range tr.limit {
+		if m.recordScan(key) {
+			t.Fatalf("scan %d rejected before capacity", i+1)
+		}
+	}
+	if !m.recordScan(key) || tr.used != tr.limit {
+		t.Fatalf("history did not stop at the slot limit: used %d of %d", tr.used, tr.limit)
+	}
+	if tr.isBlocked(key) {
+		t.Fatal("capacity rejection started a ban")
+	}
+}
+
+func TestRollingExpiryReleasesSlotsForAnotherClient(t *testing.T) {
+	now := time.Now()
+	tr := newTrackerWithLimit(func() time.Time { return now }, 3)
+	m := testMiddleware(tr, 5, time.Minute, time.Hour)
+	key := testKey("rolling", 1)
+	if m.recordScan(key) || m.recordScan(key) {
+		t.Fatal("initial scans were rejected")
+	}
+	now = now.Add(time.Second)
+	if m.recordScan(key) {
+		t.Fatal("third scan was rejected")
+	}
+	now = now.Add(time.Minute - time.Second)
+	if m.recordScan(key) || m.recordScan(testKey("rolling", 2)) {
+		t.Fatal("expired scans still occupied slots at the window boundary")
+	}
+}
+
+func TestMaximumBlockDurationDoesNotWrap(t *testing.T) {
+	now := time.Now()
+	tr := newTrackerWithLimit(func() time.Time { return now }, trackerStateLimit)
+	m := testMiddleware(tr, 1, time.Hour, time.Duration(1<<63-1))
+	key := testKey("long-ban", 1)
+	now = now.Add(time.Hour)
+	if !m.recordScan(key) {
+		t.Fatal("threshold request was not blocked")
+	}
+	now = now.Add(time.Hour)
+	if !tr.isBlocked(key) {
+		t.Fatal("long ban expired early")
+	}
+}
+
+func TestTrackerBanPromotionAndExpiry(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	tr := newTrackerWithLimit(func() time.Time { return now }, 3)
+	m := testMiddleware(tr, 3, 10*time.Minute, time.Hour)
+	banned, pending := testKey("bans", 1), testKey("bans", 2)
+
+	for i := 0; i < 3; i++ {
+		m.recordScan(banned)
+	}
+	if !tr.isBlocked(banned) {
+		t.Fatal("threshold client was not banned")
+	}
+	for i := 0; i < 2; i++ {
+		if m.recordScan(pending) {
+			t.Fatal("pending client's scan was rejected")
+		}
+	}
+	if !m.recordScan(pending) {
+		t.Fatal("pending client could not become banned at capacity")
+	}
+	if tr.used != 2 {
+		t.Fatalf("ban promotion retained history: used slots = %d, want 2", tr.used)
+	}
+
+	if m.recordScan(testKey("bans", 3)) {
+		t.Fatal("released history capacity was unavailable")
+	}
+	if !m.recordScan(testKey("bans", 4)) {
+		t.Fatal("matching scan at capacity was not rejected")
+	}
+	if !tr.isBlocked(banned) {
+		t.Fatal("capacity pressure evicted an active ban")
+	}
+
+	now = now.Add(30 * time.Minute)
+	if !m.recordScan(banned) {
+		t.Fatal("active ban did not reject a repeated scan")
+	}
+	now = now.Add(30 * time.Minute)
+	if tr.isBlocked(banned) {
+		t.Fatal("ban remained active at its exact expiry")
+	}
+	if m.recordScan(testKey("bans", 5)) {
+		t.Fatal("different client could not use capacity after ban expiry")
+	}
+}
+
+func TestTrackerSharedNameUsesShortestWindow(t *testing.T) {
+	now := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+	tr := newTrackerWithLimit(func() time.Time { return now }, 16)
+	longWindow := testMiddleware(tr, 3, 10*time.Second, time.Minute)
+	shortWindow := testMiddleware(tr, 3, 2*time.Second, time.Minute)
+	key := testKey("shared-name", 1)
+
+	if longWindow.recordScan(key) {
+		t.Fatal("initial scan was rejected")
+	}
+	now = now.Add(3 * time.Second)
+	if shortWindow.recordScan(key) {
+		t.Fatal("short-window scan was rejected")
+	}
+	now = now.Add(time.Second)
+	if longWindow.recordScan(key) || tr.isBlocked(key) {
+		t.Fatal("long window resurrected a hit discarded by the shorter window")
+	}
+}
+
+func TestServeHTTPAtCapacity(t *testing.T) {
+	now := time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC)
+	var calls atomic.Int32
+	h := testHandler(t, &Config{Threshold: 2, Window: "1m", BlockDuration: "1h"},
+		"capacity-handler", func() time.Time { return now }, &calls)
+	h.(*middleware).tracker = newTrackerWithLimit(func() time.Time { return now }, 1)
+
+	requireStatus(t, testRequest(h, "/x.env", "192.0.2.1:1", nil).Code, http.StatusNoContent, "first matching scan")
+	requireStatus(t, testRequest(h, "/x.env", "192.0.2.2:1", nil).Code, http.StatusForbidden, "matching scan at capacity")
+	requireStatus(t, testRequest(h, "/health", "192.0.2.2:1", nil).Code, http.StatusNoContent, "overflow client normal route")
+	requireStatus(t, testRequest(h, "/x.env", "192.0.2.1:2", nil).Code, http.StatusForbidden, "threshold ban")
+	requireStatus(t, testRequest(h, "/health", "192.0.2.1:3", nil).Code, http.StatusForbidden, "banned normal route")
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("next handler calls = %d, want 2", got)
+	}
+}

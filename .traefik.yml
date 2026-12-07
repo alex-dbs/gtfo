@@ -1,0 +1,11 @@
+displayName: GTFO
+type: middleware
+import: github.com/alex-dbs/gtfo
+summary: Block repeated scan requests and attacks.
+testData:
+  threshold: 5
+  window: 1h
+  blockDuration: 24h
+  ipHeader: ""
+  rules: []
+  disabledBuiltins: []

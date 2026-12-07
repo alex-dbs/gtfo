@@ -1,0 +1,22 @@
+http:
+  middlewares:
+    state-test:
+      plugin:
+        gtfo:
+          threshold: 2
+          window: 1h
+          blockDuration: 24h
+          ipHeader: X-Test-Client-IP
+          rules:
+            - '^/(a|b)/marker$'
+  routers:
+    a:
+      rule: PathPrefix(`/a/`)
+      service: ping@internal
+      middlewares:
+        - state-test
+    b:
+      rule: PathPrefix(`/b/`)
+      service: ping@internal
+      middlewares:
+        - state-test
