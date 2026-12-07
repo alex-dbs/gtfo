@@ -1,7 +1,7 @@
 displayName: GTFO
 type: middleware
 import: github.com/alex-dbs/gtfo
-summary: Block repeated scan requests and attacks.
+summary: Block client IPs after repeated requests for sensitive paths.
 testData:
   threshold: 5
   window: 1h
