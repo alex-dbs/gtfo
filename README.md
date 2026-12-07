@@ -94,14 +94,26 @@ GTFO checks for an active ban before it evaluates path rules. Only matching requ
 
 All middleware names share a limit of 65,536 tracking slots per process. A ban needs one slot. Pending scans use slots for their timestamps. If GTFO cannot record a matching request within the limit, it returns HTTP 403 for that request only. It keeps existing bans and continues to pass nonmatching requests from unblocked IPs. Expired state frees space as requests arrive.
 
-To test state across requests and a container restart, run `sh tests/docker-state.sh` from the checkout. The test requires Docker and `curl`.
+To test the catalog configuration and ban behavior across a Traefik restart, run `sh tests/docker-state.sh`. The test requires Go, Ruby, Docker, and `curl`.
 
 ## Publish a catalog release
 
-The [catalog](https://plugins.traefik.io/create) discovers public GitHub repositories that are not forks. To publish the first release:
+The [Traefik Plugin Catalog](https://plugins.traefik.io/create) discovers plugins on GitHub once a day. There is no submission form.
 
-1. Add the `traefik-plugin` topic to the GitHub repository.
-2. Tag the release commit `v0.1.0`. It must contain `go.mod` and `.traefik.yml` at the repository root.
-3. Push the tag to GitHub.
+Before the first public release:
 
-The catalog checks GitHub once a day. Wait for the tag to appear in the catalog before using it in Traefik.
+1. Review the repository history before making the repository public. The catalog cannot index private repositories or forks.
+2. Set the GitHub repository topic to `traefik-plugin`. Keep GitHub Issues enabled so Traefik can report import failures.
+3. Keep `go.mod` and `.traefik.yml` at the repository root. The manifest's `import` must match the Go module path.
+
+CI loads the manifest's `testData` in Traefik. GTFO uses only the Go standard library. If you add external Go packages, run `go mod vendor` and commit `vendor/` before you release.
+
+To publish the first release, run this command with the GitHub CLI:
+
+```sh
+gh workflow run release.yml --repo alex-dbs/gtfo --ref main -f version=v0.1.0
+```
+
+The Release workflow runs CI, tags the commit it tested, and creates a GitHub release with notes. Do not push the tag yourself. For each later release, choose a new stable `v0.x.y` or `v1.x.y` version. Never move a published tag because Go module proxies cache it.
+
+Wait for the version to appear in the [catalog](https://plugins.traefik.io/plugins) before installing it by tag. If Traefik opens an import issue, fix the problem and close the issue so the catalog retries. If the fix changes the source, publish a new version before closing the issue.

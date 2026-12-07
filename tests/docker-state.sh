@@ -2,10 +2,20 @@
 set -eu
 
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
-plugin=/plugins-local/src/github.com/alex-dbs/gtfo
-container=$(docker run -d -p 127.0.0.1::8100 -v "$root:$plugin:ro" traefik:3.7.13 \
+module=$(cd "$root" && go list -m)
+plugin=/plugins-local/src/$module
+test_data=$(ruby -ryaml -rjson -e '
+    manifest = YAML.load_file(ARGV[0])
+    abort ".traefik.yml: import does not match go.mod" unless manifest.fetch("import") == ARGV[1]
+    abort ".traefik.yml: expected type middleware" unless manifest.fetch("type") == "middleware"
+    data = manifest.fetch("testData")
+    abort ".traefik.yml: testData must be a mapping" unless data.is_a?(Hash)
+    puts JSON.generate(data)
+' "$root/.traefik.yml" "$module")
+container=$(docker run -d -p 127.0.0.1::8100 -v "$root:$plugin:ro" \
+    -e "GTFO_CATALOG_TEST_DATA=$test_data" traefik:3.7.13 \
     --entrypoints.web.address=:8100 \
-    --experimental.localplugins.gtfo.modulename=github.com/alex-dbs/gtfo \
+    --experimental.localplugins.gtfo.modulename="$module" \
     --providers.file.filename="$plugin/tests/docker-state.yml" \
     --ping=true --ping.manualrouting=true)
 cleanup() {
@@ -48,6 +58,7 @@ expect() {
 client=192.0.2.1
 other=192.0.2.2
 wait_ready
+expect 200 "$other" /catalog
 expect 200 "$client" /a/marker
 expect 200 "$client" /b/ok
 expect 403 "$client" /b/marker

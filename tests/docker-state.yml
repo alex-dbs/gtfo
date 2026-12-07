@@ -1,5 +1,8 @@
 http:
   middlewares:
+    catalog-test:
+      plugin:
+        gtfo: {{ env "GTFO_CATALOG_TEST_DATA" }}
     state-test:
       plugin:
         gtfo:
@@ -10,6 +13,10 @@ http:
           rules:
             - '^/(a|b)/marker$'
   routers:
+    catalog:
+      rule: Path(`/catalog`)
+      service: ping@internal
+      middlewares: [catalog-test]
     a:
       rule: PathPrefix(`/a/`)
       service: ping@internal
