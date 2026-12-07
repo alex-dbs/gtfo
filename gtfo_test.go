@@ -2,6 +2,7 @@ package gtfo
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -74,6 +75,189 @@ func TestScanSuffixesAndQueryMatching(t *testing.T) {
 	requireStatus(t, testRequest(h, "/.env", "192.0.2.3:1", nil).Code, http.StatusNoContent, "matching path on independent client")
 	if calls.Load() != 8 {
 		t.Fatalf("next handler calls = %d, want 8", calls.Load())
+	}
+}
+
+func TestRulesMatchDecodedPathAndIgnoreQuery(t *testing.T) {
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	cfg.Rules = []string{`^/exports/[0-9]+/`}
+	h := testHandler(t, cfg, "regex-rules", time.Now, &calls)
+
+	requireStatus(t, testRequest(h, "/exports%2f123/reports/archive?download=1", "192.0.2.50:1", nil).Code, http.StatusForbidden, "decoded regex path beyond suffix")
+	requireStatus(t, testRequest(h, "/exports/abc/report?next=/exports/123/", "192.0.2.51:1", nil).Code, http.StatusNoContent, "regex mismatch despite matching query")
+	requireStatus(t, testRequest(h, "/prod.env?download=1", "192.0.2.52:1", nil).Code, http.StatusForbidden, "still-active builtin")
+}
+
+func TestConservativeBuiltinBoundaries(t *testing.T) {
+	tests := []struct {
+		path string
+		want int
+	}{
+		{"/prod.env", http.StatusForbidden},
+		{"/app/.env.production.local", http.StatusForbidden},
+		{"/.env.php.bak", http.StatusForbidden},
+		{"/.env_bak", http.StatusForbidden},
+		{"/.env~", http.StatusForbidden},
+		{"/.env.vault", http.StatusForbidden},
+		{"/.git/HEAD", http.StatusForbidden},
+		{"/.git/config", http.StatusForbidden},
+		{"/.git/index", http.StatusForbidden},
+		{"/.git/logs/HEAD", http.StatusForbidden},
+		{"/.git/packed-refs", http.StatusForbidden},
+		{"/.git/COMMIT_EDITMSG", http.StatusForbidden},
+		{"/.aws/credentials", http.StatusForbidden},
+		{"/.ssh/id_rsa", http.StatusForbidden},
+		{"/.ssh/id_dsa", http.StatusForbidden},
+		{"/.ssh/id_ecdsa", http.StatusForbidden},
+		{"/.ssh/id_ed25519", http.StatusForbidden},
+		{"/.ssh/id_dsa.bak", http.StatusForbidden},
+		{"/.git-credentials", http.StatusForbidden},
+		{"/.netrc", http.StatusForbidden},
+		{"/.pgpass", http.StatusForbidden},
+		{"/.htpasswd", http.StatusForbidden},
+		{"/.aws/credentials.bak", http.StatusForbidden},
+		{"/web.config.bak", http.StatusForbidden},
+		{"/web.config~", http.StatusForbidden},
+		{"/.env.example", http.StatusNoContent},
+		{"/.env.sample", http.StatusNoContent},
+		{"/.env.template", http.StatusNoContent},
+		{"/.env.js", http.StatusNoContent},
+		{"/.env.php", http.StatusNoContent},
+		{"/assets/app.js", http.StatusNoContent},
+		{"/config/database.yml", http.StatusNoContent},
+		{"/.git/objects/ab/cdef", http.StatusNoContent},
+		{"/.git", http.StatusNoContent},
+		{"/app/.git/HEAD", http.StatusNoContent},
+		{"/app/.aws/credentials", http.StatusNoContent},
+		{"/app/.netrc", http.StatusNoContent},
+		{"/.ssh/id_rsa.pub", http.StatusNoContent},
+		{"/.aws/config", http.StatusNoContent},
+		{"/wp-config.php", http.StatusNoContent},
+		{"/wp-config.php.bak", http.StatusNoContent},
+		{"/web.config", http.StatusNoContent},
+		{"/wp-config.php.txt", http.StatusNoContent},
+		{"/web.config.txt", http.StatusNoContent},
+		{"/.env/", http.StatusNoContent},
+	}
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	h := testHandler(t, cfg, "builtin-boundaries", time.Now, &calls)
+
+	for i, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			got := testRequest(h, tc.path, fmt.Sprintf("192.0.2.%d:1", i+1), nil).Code
+			requireStatus(t, got, tc.want, tc.path)
+		})
+	}
+}
+
+func TestEachBuiltinCanBeDisabledIndependently(t *testing.T) {
+	tests := []struct {
+		id, path, otherPath string
+	}{
+		{".env", "/app/.env.production.local", "/.env.vault"},
+		{".env.vault", "/prod.env.vault", "/prod.env"},
+		{"git-metadata", "/.git/HEAD", "/prod.env"},
+		{"credential-files", "/.aws/credentials", "/prod.env"},
+		{"config-backup", "/web.config.bak", "/prod.env"},
+	}
+	for i, tc := range tests {
+		t.Run(tc.id, func(t *testing.T) {
+			cfg := CreateConfig()
+			cfg.Threshold = 1
+			cfg.DisabledBuiltins = []string{tc.id}
+			h := testHandler(t, cfg, "disable-"+tc.id, time.Now, &atomic.Int32{})
+			requireStatus(t, testRequest(h, tc.path, fmt.Sprintf("192.0.2.%d:1", i+100), nil).Code, http.StatusNoContent, "disabled "+tc.id)
+			requireStatus(t, testRequest(h, tc.otherPath, fmt.Sprintf("192.0.2.%d:1", i+110), nil).Code, http.StatusForbidden, "independent builtin")
+		})
+	}
+}
+
+func TestDisabledBuiltinsAreIndependent(t *testing.T) {
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	cfg.DisabledBuiltins = []string{".env"}
+	h := testHandler(t, cfg, "disabled-env", time.Now, &calls)
+
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.53:1", nil).Code, http.StatusNoContent, "disabled .env")
+	requireStatus(t, testRequest(h, "/prod.env.vault", "192.0.2.54:1", nil).Code, http.StatusForbidden, "active .env.vault")
+}
+
+func TestDisabledBuiltinDoesNotDisableMatchingRule(t *testing.T) {
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	cfg.Rules = []string{`\.env$`}
+	cfg.DisabledBuiltins = []string{".env"}
+	h := testHandler(t, cfg, "disabled-builtin-rule", time.Now, &calls)
+
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.55:1", nil).Code, http.StatusForbidden, "custom rule still matches")
+}
+
+func TestDisablingAllBuiltinsDoesNotChangeDefaultMiddleware(t *testing.T) {
+	var disabledCalls, defaultCalls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	cfg.DisabledBuiltins = []string{".env", ".env.vault", "git-metadata", "credential-files", "config-backup"}
+	disabled := testHandler(t, cfg, "disabled-builtins", time.Now, &disabledCalls)
+
+	baselineConfig := CreateConfig()
+	baselineConfig.Threshold = 1
+	baseline := testHandler(t, baselineConfig, "default-builtins", time.Now, &defaultCalls)
+
+	requireStatus(t, testRequest(disabled, "/prod.env", "192.0.2.56:1", nil).Code, http.StatusNoContent, "disabled .env")
+	requireStatus(t, testRequest(disabled, "/prod.env.vault", "192.0.2.57:1", nil).Code, http.StatusNoContent, "disabled .env.vault")
+	requireStatus(t, testRequest(disabled, "/.git/HEAD", "192.0.2.60:1", nil).Code, http.StatusNoContent, "disabled git-metadata")
+	requireStatus(t, testRequest(disabled, "/.aws/credentials", "192.0.2.61:1", nil).Code, http.StatusNoContent, "disabled credential-files")
+	requireStatus(t, testRequest(disabled, "/web.config.bak", "192.0.2.62:1", nil).Code, http.StatusNoContent, "disabled config-backup")
+	requireStatus(t, testRequest(baseline, "/prod.env", "192.0.2.58:1", nil).Code, http.StatusForbidden, "default .env")
+	requireStatus(t, testRequest(baseline, "/prod.env.vault", "192.0.2.59:1", nil).Code, http.StatusForbidden, "default .env.vault")
+	requireStatus(t, testRequest(baseline, "/.git/HEAD", "192.0.2.63:1", nil).Code, http.StatusForbidden, "default git-metadata")
+	requireStatus(t, testRequest(baseline, "/.aws/credentials", "192.0.2.64:1", nil).Code, http.StatusForbidden, "default credential-files")
+	requireStatus(t, testRequest(baseline, "/web.config.bak", "192.0.2.65:1", nil).Code, http.StatusForbidden, "default config-backup")
+	if got := disabledCalls.Load(); got != 5 {
+		t.Fatalf("disabled middleware handler calls = %d, want 5", got)
+	}
+	if got := defaultCalls.Load(); got != 0 {
+		t.Fatalf("default middleware handler calls = %d, want 0", got)
+	}
+}
+
+func TestOverlappingBuiltinAndRuleCountOnce(t *testing.T) {
+	var calls atomic.Int32
+	cfg := &Config{
+		Threshold:     2,
+		Window:        "1m",
+		BlockDuration: "1m",
+		Rules:         []string{`\.env$`},
+	}
+	h := testHandler(t, cfg, "overlapping-rules", time.Now, &calls)
+
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.54:1", nil).Code, http.StatusNoContent, "first overlapping match")
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.54:1", nil).Code, http.StatusForbidden, "second overlapping match")
+}
+
+func TestInvalidRuleConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*Config)
+	}{
+		{"blank rule", func(cfg *Config) { cfg.Rules = []string{""} }},
+		{"whitespace rule", func(cfg *Config) { cfg.Rules = []string{" \t "} }},
+		{"malformed rule", func(cfg *Config) { cfg.Rules = []string{"["} }},
+		{"unknown builtin", func(cfg *Config) { cfg.DisabledBuiltins = []string{".secret"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := CreateConfig()
+			tc.configure(cfg)
+			if _, err := New(context.Background(), http.NotFoundHandler(), cfg, "invalid-rule"); err == nil {
+				t.Errorf("New accepted invalid rule configuration: %+v", cfg)
+			}
+		})
 	}
 }
 

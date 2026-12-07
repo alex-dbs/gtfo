@@ -15,10 +15,12 @@ const forwardedFor = "X-Forwarded-For"
 
 // Config sets the scan policy and the optional client IP header.
 type Config struct {
-	Threshold     int    `json:"threshold"`
-	Window        string `json:"window"`
-	BlockDuration string `json:"blockDuration"`
-	IPHeader      string `json:"ipHeader"`
+	Threshold        int      `json:"threshold"`
+	Window           string   `json:"window"`
+	BlockDuration    string   `json:"blockDuration"`
+	IPHeader         string   `json:"ipHeader"`
+	Rules            []string `json:"rules,omitempty"`
+	DisabledBuiltins []string `json:"disabledBuiltins,omitempty"`
 }
 
 // CreateConfig returns the default middleware configuration.
@@ -32,6 +34,7 @@ type middleware struct {
 	threshold     int
 	window        time.Duration
 	blockDuration time.Duration
+	rules         scanRules
 	ipHeaders     []string
 	tracker       *tracker
 }
@@ -52,6 +55,11 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		return nil, err
 	}
 
+	rules, err := newScanRules(config.Rules, config.DisabledBuiltins)
+	if err != nil {
+		return nil, err
+	}
+
 	ipHeaders := make([]string, 0, 2)
 	if custom := http.CanonicalHeaderKey(strings.TrimSpace(config.IPHeader)); custom != "" && custom != forwardedFor {
 		ipHeaders = append(ipHeaders, custom)
@@ -65,6 +73,7 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		threshold:     config.Threshold,
 		window:        window,
 		blockDuration: blockDuration,
+		rules:         rules,
 		ipHeaders:     ipHeaders,
 		tracker:       sharedTracker,
 	}, nil
@@ -105,7 +114,7 @@ func (m *middleware) clientIP(r *http.Request) (netip.Addr, error) {
 
 func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ip, err := m.clientIP(r)
-	if err == nil && m.blocked(ip.Unmap(), isScan(r.URL.Path)) {
+	if err == nil && m.blocked(ip.Unmap(), m.rules.isScan(r.URL.Path)) {
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 		return
 	}

@@ -7,3 +7,5 @@ testData:
   window: 1h
   blockDuration: 24h
   ipHeader: ""
+  rules: []
+  disabledBuiltins: []
