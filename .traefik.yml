@@ -1,11 +1,11 @@
 displayName: GTFO
 type: middleware
 import: github.com/alex-dbs/gtfo
-summary: Block client IPs after repeated requests for sensitive paths.
+summary: Block client IPs after repeated scan requests for sensitive paths.
 testData:
   threshold: 5
   window: 1h
   blockDuration: 24h
-  ipHeader: ""
+  ipHeader: "CF-Connecting-IP"
   rules: []
   disabledBuiltins: []
