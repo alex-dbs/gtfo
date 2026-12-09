@@ -82,8 +82,14 @@ The built-in rules are:
 - `.env` matches paths that end in `.env` and dotfiles with a known `.env` profile or backup suffix at any depth. For example, `/app/.env.production`, `/app/.env.local.bak`, and `/.env.php.bak` match. `/app/.env.php`, `/app/.env.example`, and `/assets/.env.js` do not.
 - `.env.vault` matches paths that end in `.env.vault`. It does not match `.ENV.VAULT`.
 - `git-metadata` matches selected paths under `/.git/`, such as `/.git/HEAD`. It does not match `/.git/config/extra`.
-- `credential-files` matches `/.aws/credentials`, the `/.ssh/id_*` private keys, `/.git-credentials`, `/.netrc`, `/.pgpass`, and `/.htpasswd` at the root, plus their backups. It does not match public keys such as `/.ssh/id_rsa.pub`.
+- `credential-files` matches `/.aws/credentials`, the `/.ssh/id_*` private keys, `/.git-credentials`, `/.gitconfig`, `/.netrc`, `/.pgpass`, `/.htpasswd`, and `/.s3cfg` at the root, plus their backups. It does not match public keys such as `/.ssh/id_rsa.pub`.
 - `config-backup` matches backups of `/web.config`, such as `/web.config.bak`. The live `/web.config` file, `/wp-config.php`, and `/wp-config.php.bak` do not match.
+- `shell-files` matches `/.bash_history`, `/.bashrc`, `/.profile`, `/.zsh_history`, and `/.zshrc` at the root. It does not match `/.bash_profile` or `/app/.bashrc`.
+- `php-backups` matches backups of `/index.php`, `/database.php`, `/settings.php`, `/configuration.php`, and `/config.inc.php` with a suffix such as `.bak`, `.old`, `.save`, or `.txt`. For example, `/index.php.bak` and `/config.inc.php.bak` match. The live `/index.php` and `/app/index.php.bak` do not.
+- `cloud-credentials` matches the root-level `/serviceAccountKey.json`, `/firebase-adminsdk.json`, `/google-services.json`, and `/secrets.json`, plus `/config/secrets.yml`.
+- `terraform` matches `/terraform.tfstate`, `/terraform.tfvars`, and `/secrets.tfvars`, plus backups such as `/terraform.tfstate.backup`.
+- `spring-actuator` matches `/actuator/env`, `/actuator/configprops`, `/actuator/mappings`, and `/actuator/heapdump`. It does not match `/actuator/health`.
+- `svn-metadata` matches `/.svn/entries` at the root.
 
 To add your own patterns, list them under `rules`:
 
