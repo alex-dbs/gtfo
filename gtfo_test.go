@@ -122,6 +122,35 @@ func TestConservativeBuiltinBoundaries(t *testing.T) {
 		{"/.aws/credentials.bak", http.StatusForbidden},
 		{"/web.config.bak", http.StatusForbidden},
 		{"/web.config~", http.StatusForbidden},
+		{"/.bash_history", http.StatusForbidden},
+		{"/.zsh_history", http.StatusForbidden},
+		{"/.bashrc", http.StatusForbidden},
+		{"/.zshrc", http.StatusForbidden},
+		{"/.profile", http.StatusForbidden},
+		{"/index.php.save", http.StatusForbidden},
+		{"/index.php.old", http.StatusForbidden},
+		{"/index.php.bak", http.StatusForbidden},
+		{"/index.php.txt", http.StatusForbidden},
+		{"/database.php.bak", http.StatusForbidden},
+		{"/settings.php.bak", http.StatusForbidden},
+		{"/config.inc.php.bak", http.StatusForbidden},
+		{"/configuration.php.bak", http.StatusForbidden},
+		{"/.s3cfg", http.StatusForbidden},
+		{"/.gitconfig", http.StatusForbidden},
+		{"/serviceAccountKey.json", http.StatusForbidden},
+		{"/firebase-adminsdk.json", http.StatusForbidden},
+		{"/google-services.json", http.StatusForbidden},
+		{"/secrets.json", http.StatusForbidden},
+		{"/config/secrets.yml", http.StatusForbidden},
+		{"/terraform.tfstate", http.StatusForbidden},
+		{"/terraform.tfstate.backup", http.StatusForbidden},
+		{"/secrets.tfvars", http.StatusForbidden},
+		{"/terraform.tfvars", http.StatusForbidden},
+		{"/actuator/env", http.StatusForbidden},
+		{"/actuator/configprops", http.StatusForbidden},
+		{"/actuator/mappings", http.StatusForbidden},
+		{"/actuator/heapdump", http.StatusForbidden},
+		{"/.svn/entries", http.StatusForbidden},
 		{"/.env.example", http.StatusNoContent},
 		{"/.env.sample", http.StatusNoContent},
 		{"/.env.template", http.StatusNoContent},
@@ -142,6 +171,19 @@ func TestConservativeBuiltinBoundaries(t *testing.T) {
 		{"/wp-config.php.txt", http.StatusNoContent},
 		{"/web.config.txt", http.StatusNoContent},
 		{"/.env/", http.StatusNoContent},
+		{"/app/.bashrc", http.StatusNoContent},
+		{"/.bash_profile", http.StatusNoContent},
+		{"/index.php", http.StatusNoContent},
+		{"/app/index.php.bak", http.StatusNoContent},
+		{"/index.php.bak.txt", http.StatusNoContent},
+		{"/app/.s3cfg", http.StatusNoContent},
+		{"/api/serviceAccountKey.json", http.StatusNoContent},
+		{"/secrets.yml", http.StatusNoContent},
+		{"/config/secrets.json", http.StatusNoContent},
+		{"/terraform.tfstate.d/app", http.StatusNoContent},
+		{"/actuator/health", http.StatusNoContent},
+		{"/actuator/env/", http.StatusNoContent},
+		{"/app/.svn/entries", http.StatusNoContent},
 	}
 	var calls atomic.Int32
 	cfg := CreateConfig()
@@ -165,6 +207,12 @@ func TestEachBuiltinCanBeDisabledIndependently(t *testing.T) {
 		{"git-metadata", "/.git/HEAD", "/prod.env"},
 		{"credential-files", "/.aws/credentials", "/prod.env"},
 		{"config-backup", "/web.config.bak", "/prod.env"},
+		{"shell-files", "/.bashrc", "/prod.env"},
+		{"php-backups", "/index.php.bak", "/prod.env"},
+		{"cloud-credentials", "/secrets.json", "/prod.env"},
+		{"terraform", "/terraform.tfstate", "/prod.env"},
+		{"spring-actuator", "/actuator/env", "/prod.env"},
+		{"svn-metadata", "/.svn/entries", "/prod.env"},
 	}
 	for i, tc := range tests {
 		t.Run(tc.id, func(t *testing.T) {
@@ -204,7 +252,7 @@ func TestDisablingAllBuiltinsDoesNotChangeDefaultMiddleware(t *testing.T) {
 	var disabledCalls, defaultCalls atomic.Int32
 	cfg := CreateConfig()
 	cfg.Threshold = 1
-	cfg.DisabledBuiltins = []string{".env", ".env.vault", "git-metadata", "credential-files", "config-backup"}
+	cfg.DisabledBuiltins = []string{".env", ".env.vault", "git-metadata", "credential-files", "config-backup", "shell-files", "php-backups", "cloud-credentials", "terraform", "spring-actuator", "svn-metadata"}
 	disabled := testHandler(t, cfg, "disabled-builtins", time.Now, &disabledCalls)
 
 	baselineConfig := CreateConfig()
@@ -216,13 +264,25 @@ func TestDisablingAllBuiltinsDoesNotChangeDefaultMiddleware(t *testing.T) {
 	requireStatus(t, testRequest(disabled, "/.git/HEAD", "192.0.2.60:1", nil).Code, http.StatusNoContent, "disabled git-metadata")
 	requireStatus(t, testRequest(disabled, "/.aws/credentials", "192.0.2.61:1", nil).Code, http.StatusNoContent, "disabled credential-files")
 	requireStatus(t, testRequest(disabled, "/web.config.bak", "192.0.2.62:1", nil).Code, http.StatusNoContent, "disabled config-backup")
+	requireStatus(t, testRequest(disabled, "/.bashrc", "192.0.2.70:1", nil).Code, http.StatusNoContent, "disabled shell-files")
+	requireStatus(t, testRequest(disabled, "/index.php.bak", "192.0.2.71:1", nil).Code, http.StatusNoContent, "disabled php-backups")
+	requireStatus(t, testRequest(disabled, "/secrets.json", "192.0.2.72:1", nil).Code, http.StatusNoContent, "disabled cloud-credentials")
+	requireStatus(t, testRequest(disabled, "/terraform.tfstate", "192.0.2.73:1", nil).Code, http.StatusNoContent, "disabled terraform")
+	requireStatus(t, testRequest(disabled, "/actuator/env", "192.0.2.74:1", nil).Code, http.StatusNoContent, "disabled spring-actuator")
+	requireStatus(t, testRequest(disabled, "/.svn/entries", "192.0.2.75:1", nil).Code, http.StatusNoContent, "disabled svn-metadata")
 	requireStatus(t, testRequest(baseline, "/prod.env", "192.0.2.58:1", nil).Code, http.StatusForbidden, "default .env")
 	requireStatus(t, testRequest(baseline, "/prod.env.vault", "192.0.2.59:1", nil).Code, http.StatusForbidden, "default .env.vault")
 	requireStatus(t, testRequest(baseline, "/.git/HEAD", "192.0.2.63:1", nil).Code, http.StatusForbidden, "default git-metadata")
 	requireStatus(t, testRequest(baseline, "/.aws/credentials", "192.0.2.64:1", nil).Code, http.StatusForbidden, "default credential-files")
 	requireStatus(t, testRequest(baseline, "/web.config.bak", "192.0.2.65:1", nil).Code, http.StatusForbidden, "default config-backup")
-	if got := disabledCalls.Load(); got != 5 {
-		t.Fatalf("disabled middleware handler calls = %d, want 5", got)
+	requireStatus(t, testRequest(baseline, "/.bashrc", "192.0.2.76:1", nil).Code, http.StatusForbidden, "default shell-files")
+	requireStatus(t, testRequest(baseline, "/index.php.bak", "192.0.2.77:1", nil).Code, http.StatusForbidden, "default php-backups")
+	requireStatus(t, testRequest(baseline, "/secrets.json", "192.0.2.78:1", nil).Code, http.StatusForbidden, "default cloud-credentials")
+	requireStatus(t, testRequest(baseline, "/terraform.tfstate", "192.0.2.79:1", nil).Code, http.StatusForbidden, "default terraform")
+	requireStatus(t, testRequest(baseline, "/actuator/env", "192.0.2.80:1", nil).Code, http.StatusForbidden, "default spring-actuator")
+	requireStatus(t, testRequest(baseline, "/.svn/entries", "192.0.2.81:1", nil).Code, http.StatusForbidden, "default svn-metadata")
+	if got := disabledCalls.Load(); got != 11 {
+		t.Fatalf("disabled middleware handler calls = %d, want 11", got)
 	}
 	if got := defaultCalls.Load(); got != 0 {
 		t.Fatalf("default middleware handler calls = %d, want 0", got)
