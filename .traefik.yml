@@ -6,6 +6,7 @@ testData:
   threshold: 5
   window: 1h
   blockDuration: 24h
+  statusCode: 403
   ipHeader: "CF-Connecting-IP"
   rules: []
   disabledBuiltins: []

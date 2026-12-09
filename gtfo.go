@@ -12,19 +12,17 @@ import (
 	"time"
 )
 
-var forbiddenBody = []byte("Forbidden\n")
-
 const forwardedFor = "X-Forwarded-For"
 
-func writeForbidden(w http.ResponseWriter) {
+func (m *middleware) writeBlock(w http.ResponseWriter) {
 	header := w.Header()
 	// Use one allocation, but keep appending to either header from changing the other.
 	values := [2]string{"text/plain; charset=utf-8", "nosniff"}
 	header["Content-Type"] = values[:1:1]
 	header["X-Content-Type-Options"] = values[1:]
 	delete(header, "Content-Length")
-	w.WriteHeader(http.StatusForbidden)
-	_, _ = w.Write(forbiddenBody)
+	w.WriteHeader(m.statusCode)
+	_, _ = w.Write(m.blockBody)
 }
 
 // Config sets the scan policy and the optional client IP header.
@@ -32,6 +30,7 @@ type Config struct {
 	Threshold        int      `json:"threshold"`
 	Window           string   `json:"window"`
 	BlockDuration    string   `json:"blockDuration"`
+	StatusCode       int      `json:"statusCode,omitempty"`
 	IPHeader         string   `json:"ipHeader"`
 	Rules            []string `json:"rules,omitempty"`
 	DisabledBuiltins []string `json:"disabledBuiltins,omitempty"`
@@ -39,7 +38,7 @@ type Config struct {
 
 // CreateConfig returns the default middleware configuration.
 func CreateConfig() *Config {
-	return &Config{Threshold: 5, Window: "1h", BlockDuration: "24h"}
+	return &Config{Threshold: 5, Window: "1h", BlockDuration: "24h", StatusCode: http.StatusForbidden}
 }
 
 type middleware struct {
@@ -48,6 +47,8 @@ type middleware struct {
 	threshold     int
 	window        time.Duration
 	blockDuration time.Duration
+	statusCode    int
+	blockBody     []byte
 	rules         scanRules
 	ipHeaders     []string
 	tracker       *tracker
@@ -69,6 +70,14 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		return nil, err
 	}
 
+	statusCode := config.StatusCode
+	if statusCode == 0 {
+		statusCode = http.StatusForbidden
+	}
+	if statusCode < 400 || statusCode > 599 {
+		return nil, fmt.Errorf("statusCode must be a client or server error status (400-599), got %d", statusCode)
+	}
+
 	rules, err := newScanRules(config.Rules, config.DisabledBuiltins)
 	if err != nil {
 		return nil, err
@@ -87,6 +96,8 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		threshold:     config.Threshold,
 		window:        window,
 		blockDuration: blockDuration,
+		statusCode:    statusCode,
+		blockBody:     []byte(http.StatusText(statusCode) + "\n"),
 		rules:         rules,
 		ipHeaders:     ipHeaders,
 		tracker:       sharedTracker,
@@ -142,7 +153,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if hasEntries {
 			if blocked, remaining := m.tracker.isBlocked(key); blocked {
 				logBlocked(key.ip, remaining)
-				writeForbidden(w)
+				m.writeBlock(w)
 				return
 			}
 		}
@@ -155,7 +166,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				} else {
 					log.Printf("gtfo: dropped scan from %s: tracker is full", key.ip)
 				}
-				writeForbidden(w)
+				m.writeBlock(w)
 				return
 			}
 			log.Printf("gtfo: scan matched %s, budget remaining %d", key.ip, result.budget)
