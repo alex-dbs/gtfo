@@ -43,12 +43,13 @@ http:
 | `threshold`        | `5`     | Number of matching requests from one IP before GTFO blocks it. |
 | `window`           | `1h`    | Time span in which GTFO counts matching requests.              |
 | `blockDuration`    | `24h`   | How long a block lasts.                                        |
+| `statusCode`       | `403`   | HTTP status code that GTFO returns for blocked requests.       |
 | `ipHeader`         | none    | Header that carries the client IP, for example `X-Real-IP` or `CF-Connecting-IP`     |
 | `rules`            | none    | Extra patterns for scan paths.                                 |
 | `disabledBuiltins` | none    | Built-in rules to disable.                                     |
 
 
-`threshold` must be at least 1. `window` and `blockDuration` must be positive durations, such as `90s` or `24h`. Traefik rejects the middleware at load time when a value is invalid.
+`threshold` must be at least 1. `window` and `blockDuration` must be positive durations, such as `90s` or `24h`. `statusCode` must be a client or server error status between 400 and 599. Traefik rejects the middleware at load time when a value is invalid.
 
 ### Docker labels & cli
 
@@ -110,7 +111,7 @@ Disabling one rule leaves the others active. A custom rule can still match a pat
 
 ## Blocking
 
-When matching requests from one IP reach the threshold, GTFO returns HTTP 403 for that request and does not call the next handler. The block applies to every path from that IP until it expires. A request during the block does not extend it. Other IPs are unaffected.
+When matching requests from one IP reach the threshold, GTFO returns the configured `statusCode`, HTTP 403 by default, for that request and does not call the next handler. The body is the status text, such as `Forbidden`. The block applies to every path from that IP until it expires. A request during the block does not extend it. Other IPs are unaffected.
 
 GTFO finds the client IP in this order:
 

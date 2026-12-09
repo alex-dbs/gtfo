@@ -500,11 +500,26 @@ func TestPositiveNonDefaultConfigurationAndValidation(t *testing.T) {
 		{Threshold: 1, Window: "bad", BlockDuration: "1s"},
 		{Threshold: 1, Window: "1s", BlockDuration: "-1s"},
 		{Threshold: 1, Window: "1s", BlockDuration: "bad"},
+		{Threshold: 1, Window: "1s", BlockDuration: "1s", StatusCode: 399},
+		{Threshold: 1, Window: "1s", BlockDuration: "1s", StatusCode: 600},
 	} {
 		if _, err := New(context.Background(), http.NotFoundHandler(), bad, "invalid"); err == nil {
 			t.Errorf("New accepted invalid configuration: %+v", bad)
 		}
 	}
+}
+
+func TestConfiguredStatusCode(t *testing.T) {
+	var calls atomic.Int32
+	h := testHandler(t, &Config{Threshold: 1, Window: "1m", BlockDuration: "1m", StatusCode: http.StatusTooManyRequests},
+		"custom-status", time.Now, &calls)
+
+	w := testRequest(h, "/.env", "192.0.2.71:1", nil)
+	requireStatus(t, w.Code, http.StatusTooManyRequests, "configured block")
+	if got := w.Body.String(); got != "Too Many Requests\n" {
+		t.Fatalf("body = %q, want %q", got, "Too Many Requests\n")
+	}
+	requireStatus(t, testRequest(h, "/health", "192.0.2.71:2", nil).Code, http.StatusTooManyRequests, "active block")
 }
 
 func TestConcurrentBurstBlocksAfterThreshold(t *testing.T) {
