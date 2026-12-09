@@ -24,17 +24,26 @@ func testMiddleware(tr *tracker, threshold int, window, blockDuration time.Durat
 	return &middleware{tracker: tr, threshold: threshold, window: window, blockDuration: blockDuration}
 }
 
+func rejected(m *middleware, key clientKey) bool {
+	return m.recordScan(key).reject
+}
+
+func blocked(tr *tracker, key clientKey) bool {
+	isBlocked, _ := tr.isBlocked(key)
+	return isBlocked
+}
+
 func TestTrackerCardinalityPressureAndExpiry(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	tr := newTrackerWithLimit(func() time.Time { return now }, 32)
 	m := testMiddleware(tr, 100, time.Hour, time.Hour)
 
 	for i := 1; i <= 32; i++ {
-		if m.recordScan(testKey("clients", byte(i))) {
+		if rejected(m, testKey("clients", byte(i))) {
 			t.Fatalf("client %d was rejected before capacity", i)
 		}
 	}
-	if !m.recordScan(testKey("clients", 33)) {
+	if !rejected(m, testKey("clients", 33)) {
 		t.Fatal("matching scan at capacity was not rejected")
 	}
 	if tr.used != 32 {
@@ -43,12 +52,12 @@ func TestTrackerCardinalityPressureAndExpiry(t *testing.T) {
 
 	now = now.Add(time.Hour)
 	fresh := testKey("new-policy", 34)
-	if m.recordScan(fresh) {
+	if rejected(m, fresh) {
 		t.Fatal("new client was rejected at exact expiry")
 	}
 	// Ordinary traffic drains the expired backlog without one request doing it all.
 	for range 32 {
-		if tr.isBlocked(fresh) {
+		if blocked(tr, fresh) {
 			t.Fatal("one scan became a ban during cleanup")
 		}
 	}
@@ -67,14 +76,14 @@ func TestTrackerBoundsHistoryForHugeThreshold(t *testing.T) {
 	key := testKey("hot", 1)
 
 	for i := range tr.limit {
-		if m.recordScan(key) {
+		if rejected(m, key) {
 			t.Fatalf("scan %d rejected before capacity", i+1)
 		}
 	}
-	if !m.recordScan(key) || tr.used != tr.limit {
+	if !rejected(m, key) || tr.used != tr.limit {
 		t.Fatalf("history did not stop at the slot limit: used %d of %d", tr.used, tr.limit)
 	}
-	if tr.isBlocked(key) {
+	if blocked(tr, key) {
 		t.Fatal("capacity rejection started a ban")
 	}
 }
@@ -84,15 +93,15 @@ func TestRollingExpiryReleasesSlotsForAnotherClient(t *testing.T) {
 	tr := newTrackerWithLimit(func() time.Time { return now }, 3)
 	m := testMiddleware(tr, 5, time.Minute, time.Hour)
 	key := testKey("rolling", 1)
-	if m.recordScan(key) || m.recordScan(key) {
+	if rejected(m, key) || rejected(m, key) {
 		t.Fatal("initial scans were rejected")
 	}
 	now = now.Add(time.Second)
-	if m.recordScan(key) {
+	if rejected(m, key) {
 		t.Fatal("third scan was rejected")
 	}
 	now = now.Add(time.Minute - time.Second)
-	if m.recordScan(key) || m.recordScan(testKey("rolling", 2)) {
+	if rejected(m, key) || rejected(m, testKey("rolling", 2)) {
 		t.Fatal("expired scans still occupied slots at the window boundary")
 	}
 }
@@ -103,11 +112,11 @@ func TestMaximumBlockDurationDoesNotWrap(t *testing.T) {
 	m := testMiddleware(tr, 1, time.Hour, time.Duration(1<<63-1))
 	key := testKey("long-ban", 1)
 	now = now.Add(time.Hour)
-	if !m.recordScan(key) {
+	if !rejected(m, key) {
 		t.Fatal("threshold request was not blocked")
 	}
 	now = now.Add(time.Hour)
-	if !tr.isBlocked(key) {
+	if !blocked(tr, key) {
 		t.Fatal("long ban expired early")
 	}
 }
@@ -119,42 +128,42 @@ func TestTrackerBanPromotionAndExpiry(t *testing.T) {
 	banned, pending := testKey("bans", 1), testKey("bans", 2)
 
 	for i := 0; i < 3; i++ {
-		m.recordScan(banned)
+		rejected(m, banned)
 	}
-	if !tr.isBlocked(banned) {
+	if !blocked(tr, banned) {
 		t.Fatal("threshold client was not banned")
 	}
 	for i := 0; i < 2; i++ {
-		if m.recordScan(pending) {
+		if rejected(m, pending) {
 			t.Fatal("pending client's scan was rejected")
 		}
 	}
-	if !m.recordScan(pending) {
+	if !rejected(m, pending) {
 		t.Fatal("pending client could not become banned at capacity")
 	}
 	if tr.used != 2 {
 		t.Fatalf("ban promotion retained history: used slots = %d, want 2", tr.used)
 	}
 
-	if m.recordScan(testKey("bans", 3)) {
+	if rejected(m, testKey("bans", 3)) {
 		t.Fatal("released history capacity was unavailable")
 	}
-	if !m.recordScan(testKey("bans", 4)) {
+	if !rejected(m, testKey("bans", 4)) {
 		t.Fatal("matching scan at capacity was not rejected")
 	}
-	if !tr.isBlocked(banned) {
+	if !blocked(tr, banned) {
 		t.Fatal("capacity pressure evicted an active ban")
 	}
 
 	now = now.Add(30 * time.Minute)
-	if !m.recordScan(banned) {
+	if !rejected(m, banned) {
 		t.Fatal("active ban did not reject a repeated scan")
 	}
 	now = now.Add(30 * time.Minute)
-	if tr.isBlocked(banned) {
+	if blocked(tr, banned) {
 		t.Fatal("ban remained active at its exact expiry")
 	}
-	if m.recordScan(testKey("bans", 5)) {
+	if rejected(m, testKey("bans", 5)) {
 		t.Fatal("different client could not use capacity after ban expiry")
 	}
 }
@@ -166,15 +175,15 @@ func TestTrackerSharedNameUsesShortestWindow(t *testing.T) {
 	shortWindow := testMiddleware(tr, 3, 2*time.Second, time.Minute)
 	key := testKey("shared-name", 1)
 
-	if longWindow.recordScan(key) {
+	if rejected(longWindow, key) {
 		t.Fatal("initial scan was rejected")
 	}
 	now = now.Add(3 * time.Second)
-	if shortWindow.recordScan(key) {
+	if rejected(shortWindow, key) {
 		t.Fatal("short-window scan was rejected")
 	}
 	now = now.Add(time.Second)
-	if longWindow.recordScan(key) || tr.isBlocked(key) {
+	if rejected(longWindow, key) || blocked(tr, key) {
 		t.Fatal("long window resurrected a hit discarded by the shorter window")
 	}
 }
