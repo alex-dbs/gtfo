@@ -34,6 +34,8 @@ type Config struct {
 	IPHeader         string   `json:"ipHeader"`
 	Rules            []string `json:"rules,omitempty"`
 	DisabledBuiltins []string `json:"disabledBuiltins,omitempty"`
+	IgnoredIPs       []string `json:"ignoredIPs,omitempty"`
+	IgnoredCIDRs     []string `json:"ignoredCIDRs,omitempty"`
 }
 
 // CreateConfig returns the default middleware configuration.
@@ -51,6 +53,7 @@ type middleware struct {
 	blockBody     []byte
 	rules         scanRules
 	ipHeaders     []string
+	ignored       ignoreList
 	tracker       *tracker
 }
 
@@ -83,6 +86,11 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		return nil, err
 	}
 
+	ignored, err := newIgnoreList(config.IgnoredIPs, config.IgnoredCIDRs)
+	if err != nil {
+		return nil, err
+	}
+
 	ipHeaders := make([]string, 0, 2)
 	if custom := http.CanonicalHeaderKey(strings.TrimSpace(config.IPHeader)); custom != "" && custom != forwardedFor {
 		ipHeaders = append(ipHeaders, custom)
@@ -100,6 +108,7 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		blockBody:     []byte(http.StatusText(statusCode) + "\n"),
 		rules:         rules,
 		ipHeaders:     ipHeaders,
+		ignored:       ignored,
 		tracker:       sharedTracker,
 	}, nil
 }
@@ -111,6 +120,47 @@ func positiveDuration(name, value string) (time.Duration, error) {
 	}
 
 	return d, nil
+}
+
+type ignoreList struct {
+	ips      []netip.Addr
+	prefixes []netip.Prefix
+}
+
+func newIgnoreList(ips, cidrs []string) (ignoreList, error) {
+	list := ignoreList{
+		ips:      make([]netip.Addr, 0, len(ips)),
+		prefixes: make([]netip.Prefix, 0, len(cidrs)),
+	}
+	for _, value := range ips {
+		addr, err := netip.ParseAddr(strings.TrimSpace(value))
+		if err != nil {
+			return ignoreList{}, fmt.Errorf("ignoredIPs: invalid IP address %q", value)
+		}
+
+		addr = addr.Unmap()
+		list.ips = append(list.ips, addr)
+	}
+
+	for _, value := range cidrs {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if err != nil {
+			return ignoreList{}, fmt.Errorf("ignoredCIDRs: invalid CIDR %q", value)
+		}
+
+		// Match the IPv4 form used for client addresses.
+		if prefix.Addr().Is4In6() {
+			if prefix.Bits() < 96 {
+				log.Printf("gtfo: WARN ignoredCIDRs: skipping %q: IPv4-mapped prefix must be /96 or longer", value)
+				continue
+			}
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+
+		list.prefixes = append(list.prefixes, prefix.Masked())
+	}
+
+	return list, nil
 }
 
 func (m *middleware) clientIP(r *http.Request) (netip.Addr, error) {
@@ -141,36 +191,57 @@ func logBlocked(ip netip.Addr, remaining time.Duration) {
 	log.Printf("gtfo: blocked %s for %s", ip, remaining.Round(time.Second))
 }
 
+func (m *middleware) isIgnored(ip netip.Addr) bool {
+	for _, addr := range m.ignored.ips {
+		if addr == ip {
+			return true
+		}
+	}
+
+	ip = ip.WithZone("")
+	for _, prefix := range m.ignored.prefixes {
+		if prefix.Contains(ip) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	hasEntries := m.tracker.hasEntries()
-	if !hasEntries && !m.rules.isScan(r.URL.Path) {
+	ip, err := m.clientIP(r)
+	if err != nil {
 		m.next.ServeHTTP(w, r)
 		return
 	}
 
-	if ip, err := m.clientIP(r); err == nil {
-		key := clientKey{m.name, ip.Unmap()}
-		if hasEntries {
-			if blocked, remaining := m.tracker.isBlocked(key); blocked {
-				logBlocked(key.ip, remaining)
-				m.writeBlock(w)
-				return
-			}
+	ip = ip.Unmap()
+	if m.isIgnored(ip) {
+		m.next.ServeHTTP(w, r)
+		return
+	}
+
+	key := clientKey{m.name, ip}
+	if m.tracker.hasEntries() {
+		if blocked, remaining := m.tracker.isBlocked(key); blocked {
+			logBlocked(key.ip, remaining)
+			m.writeBlock(w)
+			return
 		}
-		// With an empty tracker, the path already matched above.
-		if !hasEntries || m.rules.isScan(r.URL.Path) {
-			result := m.recordScan(key)
-			if result.reject {
-				if result.blocked {
-					logBlocked(key.ip, result.remaining)
-				} else {
-					log.Printf("gtfo: dropped scan from %s: tracker is full", key.ip)
-				}
-				m.writeBlock(w)
-				return
+	}
+
+	if m.rules.isScan(r.URL.Path) {
+		result := m.recordScan(key)
+		if result.reject {
+			if result.blocked {
+				logBlocked(key.ip, result.remaining)
+			} else {
+				log.Printf("gtfo: dropped scan from %s: tracker is full", key.ip)
 			}
-			log.Printf("gtfo: scan matched %s, budget remaining %d", key.ip, result.budget)
+			m.writeBlock(w)
+			return
 		}
+		log.Printf("gtfo: scan matched %s, budget remaining %d", key.ip, result.budget)
 	}
 
 	m.next.ServeHTTP(w, r)

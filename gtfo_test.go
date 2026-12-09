@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -318,6 +319,192 @@ func TestInvalidRuleConfiguration(t *testing.T) {
 			tc.configure(cfg)
 			if _, err := New(context.Background(), http.NotFoundHandler(), cfg, "invalid-rule"); err == nil {
 				t.Errorf("New accepted invalid rule configuration: %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestIgnoredIPsAndCIDRsSkipChecks(t *testing.T) {
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	cfg.IgnoredIPs = []string{"192.0.2.10", "2001:db8::1", "::ffff:192.0.2.12"}
+	cfg.IgnoredCIDRs = []string{"198.51.100.5/24", "2001:db8:1::/48", "::ffff:203.0.113.7/120"}
+	h := testHandler(t, cfg, "ignored-clients", time.Now, &calls)
+
+	ignored := []string{
+		"192.0.2.10:1",
+		"[::ffff:192.0.2.10]:1",
+		"192.0.2.12:1",
+		"198.51.100.0:1",
+		"198.51.100.255:1",
+		"[::ffff:198.51.100.77]:1",
+		"203.0.113.0:1",
+		"203.0.113.255:1",
+		"[::ffff:203.0.113.77]:1",
+		"[2001:db8::1]:1",
+		"[2001:db8:1::9]:1",
+	}
+	for _, remote := range ignored {
+		for range 3 {
+			requireStatus(t, testRequest(h, "/prod.env", remote, nil).Code, http.StatusNoContent, "ignored scan from "+remote)
+		}
+	}
+	if got := calls.Load(); got != int32(len(ignored)*3) {
+		t.Fatalf("next handler calls = %d, want %d", got, len(ignored)*3)
+	}
+	for _, remote := range []string{
+		"192.0.2.11:1",
+		"198.51.99.255:1",
+		"198.51.101.0:1",
+		"203.0.112.255:1",
+		"203.0.114.0:1",
+		"[2001:db8::2]:1",
+		"[2001:db8:2::1]:1",
+	} {
+		requireStatus(t, testRequest(h, "/prod.env", remote, nil).Code, http.StatusForbidden, "non-ignored client "+remote)
+	}
+}
+
+func TestIgnoredMappedCIDRWidths(t *testing.T) {
+	for _, tc := range []struct {
+		cidr, ignored, other string
+	}{
+		{"::ffff:192.0.2.1/96", "203.0.113.255", "2001:db8::1"},
+		{"::ffff:192.0.2.1/128", "192.0.2.1", "192.0.2.2"},
+	} {
+		t.Run(tc.cidr, func(t *testing.T) {
+			cfg := CreateConfig()
+			cfg.Threshold = 1
+			cfg.IgnoredCIDRs = []string{tc.cidr}
+			h := testHandler(t, cfg, "mapped-cidr", time.Now, &atomic.Int32{})
+			requireStatus(t, testRequest(h, "/.env", tc.ignored, nil).Code, http.StatusNoContent, "ignored client")
+			requireStatus(t, testRequest(h, "/.env", "::ffff:"+tc.ignored, nil).Code, http.StatusNoContent, "ignored mapped client")
+			requireStatus(t, testRequest(h, "/.env", tc.other, nil).Code, http.StatusForbidden, "client outside CIDR")
+		})
+	}
+}
+
+func TestIgnoredMappedCIDRBelow96IsSkipped(t *testing.T) {
+	for _, tc := range []struct {
+		cidr, wouldBeClient string
+	}{
+		{"::ffff:192.0.2.1/0", "192.0.2.1"},
+		{"::ffff:203.0.113.1/64", "203.0.113.1"},
+		{"::ffff:192.0.2.1/95", "192.0.2.1"},
+	} {
+		t.Run(tc.cidr, func(t *testing.T) {
+			writer, flags := log.Writer(), log.Flags()
+			var out bytes.Buffer
+			log.SetOutput(&out)
+			log.SetFlags(0)
+			defer func() {
+				log.SetOutput(writer)
+				log.SetFlags(flags)
+			}()
+
+			cfg := CreateConfig()
+			cfg.Threshold = 1
+			cfg.IgnoredCIDRs = []string{"198.51.100.0/24", tc.cidr, "2001:db8:1::/48"}
+			h := testHandler(t, cfg, "mapped-cidr-skip-"+tc.cidr, time.Now, &atomic.Int32{})
+
+			logs := out.String()
+			if !strings.Contains(logs, "WARN ignoredCIDRs") || !strings.Contains(logs, tc.cidr) {
+				t.Fatalf("log output = %q, want a warning that names %q", logs, tc.cidr)
+			}
+
+			requireStatus(t, testRequest(h, "/.env", "198.51.100.5:1", nil).Code, http.StatusNoContent, "CIDR before skipped entry")
+			requireStatus(t, testRequest(h, "/.env", "[2001:db8:1::5]:1", nil).Code, http.StatusNoContent, "CIDR after skipped entry")
+			requireStatus(t, testRequest(h, "/.env", tc.wouldBeClient+":1", nil).Code, http.StatusForbidden, "client in skipped mapped range")
+		})
+	}
+}
+
+func TestIgnoredIPv6Zones(t *testing.T) {
+	t.Run("remote address", func(t *testing.T) {
+		cfg := CreateConfig()
+		cfg.Threshold = 1
+		cfg.IgnoredIPs = []string{"fe80::1%en0"}
+		cfg.IgnoredCIDRs = []string{"2001:db8:2::/48"}
+		h := testHandler(t, cfg, "ignored-zones-remote", time.Now, &atomic.Int32{})
+
+		for range 3 {
+			requireStatus(t, testRequest(h, "/prod.env", "[fe80::1%en0]:1234", nil).Code, http.StatusNoContent, "zoned client repeat scan")
+		}
+		requireStatus(t, testRequest(h, "/prod.env", "[fe80::1%en1]:1234", nil).Code, http.StatusForbidden, "same address with another zone")
+		requireStatus(t, testRequest(h, "/prod.env", "[fe80::1]:1234", nil).Code, http.StatusForbidden, "same address with no zone")
+		requireStatus(t, testRequest(h, "/prod.env", "[fe80::2%en0]:1234", nil).Code, http.StatusForbidden, "other address with the same zone")
+		requireStatus(t, testRequest(h, "/prod.env", "[2001:db8:2::5%en0]:1234", nil).Code, http.StatusNoContent, "zoned client in CIDR")
+		requireStatus(t, testRequest(h, "/prod.env", "[2001:db8:2::6]:1234", nil).Code, http.StatusNoContent, "unzoned client in CIDR")
+	})
+
+	t.Run("configured header", func(t *testing.T) {
+		cfg := CreateConfig()
+		cfg.Threshold = 1
+		cfg.IPHeader = "X-Real-IP"
+		cfg.IgnoredIPs = []string{"fe80::1%en0"}
+		cfg.IgnoredCIDRs = []string{"2001:db8:2::/48"}
+		h := testHandler(t, cfg, "ignored-zones-header", time.Now, &atomic.Int32{})
+
+		headers := map[string]string{"X-Real-IP": "fe80::1%en0"}
+		for range 2 {
+			requireStatus(t, testRequest(h, "/prod.env", "192.0.2.40:1", headers).Code, http.StatusNoContent, "zoned header client repeat scan")
+		}
+		headers = map[string]string{"X-Real-IP": "fe80::1%en1"}
+		requireStatus(t, testRequest(h, "/prod.env", "192.0.2.41:1", headers).Code, http.StatusForbidden, "header client with another zone")
+		headers = map[string]string{"X-Real-IP": "fe80::1"}
+		requireStatus(t, testRequest(h, "/prod.env", "192.0.2.42:1", headers).Code, http.StatusForbidden, "header client with no zone")
+		headers = map[string]string{"X-Real-IP": "2001:db8:2::9%en0"}
+		requireStatus(t, testRequest(h, "/prod.env", "192.0.2.43:1", headers).Code, http.StatusNoContent, "zoned header client in CIDR")
+	})
+}
+
+func TestIgnoredIPBypassesExistingBlock(t *testing.T) {
+	var calls atomic.Int32
+	oldTracker := sharedTracker
+	sharedTracker = newTracker()
+	defer func() { sharedTracker = oldTracker }()
+
+	blocking := testHandler(t, &Config{Threshold: 1, Window: "1m", BlockDuration: "1m"}, "ignore-bypass", nil, &calls)
+	requireStatus(t, testRequest(blocking, "/prod.env", "192.0.2.20:1", nil).Code, http.StatusForbidden, "block setup")
+
+	cfg := &Config{Threshold: 1, Window: "1m", BlockDuration: "1m", IgnoredIPs: []string{"192.0.2.20"}}
+	ignoring := testHandler(t, cfg, "ignore-bypass", nil, &calls)
+	requireStatus(t, testRequest(ignoring, "/prod.env", "192.0.2.20:1", nil).Code, http.StatusNoContent, "ignored client with an existing block")
+	requireStatus(t, testRequest(ignoring, "/health", "192.0.2.20:1", nil).Code, http.StatusNoContent, "ignored client on a benign path")
+}
+
+func TestIgnoredCIDRUsesResolvedClientIP(t *testing.T) {
+	var calls atomic.Int32
+	cfg := CreateConfig()
+	cfg.Threshold = 1
+	cfg.IPHeader = "X-Real-IP"
+	cfg.IgnoredCIDRs = []string{"10.0.0.0/8"}
+	h := testHandler(t, cfg, "ignored-header", time.Now, &calls)
+
+	headers := map[string]string{"X-Real-IP": "10.1.2.3"}
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.30:1", headers).Code, http.StatusNoContent, "ignored header client")
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.30:2", headers).Code, http.StatusNoContent, "ignored header client second scan")
+	requireStatus(t, testRequest(h, "/prod.env", "192.0.2.30:3", map[string]string{"X-Real-IP": "203.0.113.5"}).Code, http.StatusForbidden, "non-ignored header client")
+}
+
+func TestInvalidIgnoreConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*Config)
+	}{
+		{"invalid IP", func(cfg *Config) { cfg.IgnoredIPs = []string{"192.0.2.999"} }},
+		{"CIDR in ignoredIPs", func(cfg *Config) { cfg.IgnoredIPs = []string{"192.0.2.0/24"} }},
+		{"blank IP", func(cfg *Config) { cfg.IgnoredIPs = []string{" \t "} }},
+		{"invalid CIDR", func(cfg *Config) { cfg.IgnoredCIDRs = []string{"192.0.2.0/33"} }},
+		{"address in ignoredCIDRs", func(cfg *Config) { cfg.IgnoredCIDRs = []string{"192.0.2.1"} }},
+		{"blank CIDR", func(cfg *Config) { cfg.IgnoredCIDRs = []string{""} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := CreateConfig()
+			tc.configure(cfg)
+			if _, err := New(context.Background(), http.NotFoundHandler(), cfg, "invalid-ignore"); err == nil {
+				t.Errorf("New accepted invalid ignore configuration: %+v", cfg)
 			}
 		})
 	}

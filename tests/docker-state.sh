@@ -57,8 +57,16 @@ expect() {
 
 client=192.0.2.1
 other=192.0.2.2
+ignored=192.0.2.50
+ignored_cidr=198.51.100.1
 wait_ready
 expect 200 "$other" /catalog
+expect 200 "$ignored" /a/marker
+expect 200 "$ignored" /a/marker
+expect 200 "$ignored" /a/ok
+expect 200 "$ignored_cidr" /b/marker
+expect 200 "$ignored_cidr" /b/marker
+expect 200 "$ignored_cidr" /b/ok
 expect 200 "$client" /a/marker
 expect 200 "$client" /b/ok
 expect 403 "$client" /b/marker

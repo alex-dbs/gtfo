@@ -45,6 +45,8 @@ http:
 | `blockDuration`    | `24h`   | How long a block lasts.                                        |
 | `statusCode`       | `403`   | HTTP status code that GTFO returns for blocked requests.       |
 | `ipHeader`         | none    | Header that carries the client IP, for example `X-Real-IP` or `CF-Connecting-IP`     |
+| `ignoredIPs`       | none    | Client IPs that GTFO never checks.                             |
+| `ignoredCIDRs`     | none    | Client CIDR ranges that GTFO never checks.                     |
 | `rules`            | none    | Extra patterns for scan paths.                                 |
 | `disabledBuiltins` | none    | Built-in rules to disable.                                     |
 
@@ -72,7 +74,7 @@ services:
       - traefik.http.routers.app.middlewares=gtfo
 ```
 
-For list options, put a comma-separated value in the label, for example `traefik.http.middlewares.gtfo.plugin.gtfo.disabledBuiltins=.env,config-backup`. A regular expression that contains a comma cannot be set from a label, so use the file provider for that pattern.
+For list options, put a comma-separated value in the label, for example `traefik.http.middlewares.gtfo.plugin.gtfo.disabledBuiltins=.env,config-backup` or `traefik.http.middlewares.gtfo.plugin.gtfo.ignoredCIDRs=10.0.0.0/8,192.168.0.0/16`. A regular expression that contains a comma cannot be set from a label, so use the file provider for that pattern.
 
 ## What counts as a scan (builtin rules)
 
@@ -108,6 +110,25 @@ disabledBuiltins: [".env"]
 ```
 
 Disabling one rule leaves the others active. A custom rule can still match a path after you disable a built-in rule. List every built-in ID to use only your rules.
+
+## Ignoring clients
+
+Set `ignoredIPs` to single addresses and `ignoredCIDRs` to ranges. GTFO passes requests from these clients to the next handler without blocking them.
+
+```yaml
+ignoredIPs:
+  - 192.0.2.10
+  - 2001:db8::1
+ignoredCIDRs:
+  - 10.0.0.0/8
+  - 2001:db8:100::/48
+```
+
+GTFO finds the client IP as described in [Blocking](#blocking).
+
+An `ignoredIPs` entry keeps its IPv6 zone. The entry `fe80::1%en0` matches only that address and zone. The same address with another zone, or with no zone, is still checked. A CIDR range has no zone. GTFO matches `ignoredCIDRs` entries against the client address without its zone. A client from `2001:db8:100::1%en0` matches `2001:db8:100::/48`.
+
+Use `/96` or longer for an IPv4-mapped IPv6 range in `ignoredCIDRs`. For example, `::ffff:192.0.2.0/120` is valid. GTFO logs a warning and skips a mapped range that is shorter than `/96`. The middleware still loads, and the other entries still apply. GTFO rejects other invalid addresses and ranges at load time.
 
 ## Blocking
 
