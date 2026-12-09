@@ -1,8 +1,10 @@
 package gtfo
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -515,5 +517,35 @@ func TestForbiddenResponseHeadersAndIsolation(t *testing.T) {
 	}
 	if got := second.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Errorf("second X-Content-Type-Options = %q", got)
+	}
+}
+
+func TestLogsBudgetAndActiveBlock(t *testing.T) {
+	now := time.Date(2026, 6, 7, 8, 9, 10, 0, time.UTC)
+	var calls atomic.Int32
+	h := testHandler(t, &Config{Threshold: 3, Window: "1m", BlockDuration: "1h"},
+		"logging", func() time.Time { return now }, &calls)
+
+	writer, flags := log.Writer(), log.Flags()
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	}()
+
+	requireStatus(t, testRequest(h, "/x.env", "192.0.2.1:1", nil).Code, http.StatusNoContent, "first scan")
+	requireStatus(t, testRequest(h, "/x.env", "192.0.2.1:2", nil).Code, http.StatusNoContent, "second scan")
+	requireStatus(t, testRequest(h, "/x.env", "192.0.2.1:3", nil).Code, http.StatusForbidden, "threshold scan")
+	now = now.Add(15 * time.Minute)
+	requireStatus(t, testRequest(h, "/health", "192.0.2.1:4", nil).Code, http.StatusForbidden, "blocked request")
+
+	want := "gtfo: scan matched 192.0.2.1, budget remaining 1\n" +
+		"gtfo: scan matched 192.0.2.1, budget remaining 0\n" +
+		"gtfo: blocked 192.0.2.1 for 1h0m0s\n" +
+		"gtfo: blocked 192.0.2.1 for 45m0s\n"
+	if got := out.String(); got != want {
+		t.Fatalf("log output =\n%q\nwant\n%q", got, want)
 	}
 }

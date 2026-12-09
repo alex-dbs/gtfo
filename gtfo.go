@@ -4,6 +4,7 @@ package gtfo
 import (
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -125,6 +126,10 @@ func (m *middleware) clientIP(r *http.Request) (netip.Addr, error) {
 	return netip.ParseAddr(host)
 }
 
+func logBlocked(ip netip.Addr, remaining time.Duration) {
+	log.Printf("gtfo: blocked %s for %s", ip, remaining.Round(time.Second))
+}
+
 func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hasEntries := m.tracker.hasEntries()
 	if !hasEntries && !m.rules.isScan(r.URL.Path) {
@@ -134,14 +139,26 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if ip, err := m.clientIP(r); err == nil {
 		key := clientKey{m.name, ip.Unmap()}
-		if hasEntries && m.tracker.isBlocked(key) {
-			writeForbidden(w)
-			return
+		if hasEntries {
+			if blocked, remaining := m.tracker.isBlocked(key); blocked {
+				logBlocked(key.ip, remaining)
+				writeForbidden(w)
+				return
+			}
 		}
 		// With an empty tracker, the path already matched above.
-		if (!hasEntries || m.rules.isScan(r.URL.Path)) && m.recordScan(key) {
-			writeForbidden(w)
-			return
+		if !hasEntries || m.rules.isScan(r.URL.Path) {
+			result := m.recordScan(key)
+			if result.reject {
+				if result.blocked {
+					logBlocked(key.ip, result.remaining)
+				} else {
+					log.Printf("gtfo: dropped scan from %s: tracker is full", key.ip)
+				}
+				writeForbidden(w)
+				return
+			}
+			log.Printf("gtfo: scan matched %s, budget remaining %d", key.ip, result.budget)
 		}
 	}
 

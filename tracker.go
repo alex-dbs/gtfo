@@ -23,6 +23,14 @@ type scanTime struct {
 	next *scanTime
 }
 
+// scanResult reports what a matching request did to an IP's state.
+type scanResult struct {
+	reject    bool          // Answer with 403.
+	blocked   bool          // Reject is due to a block rather than table capacity.
+	remaining time.Duration // Block time left when blocked.
+	budget    int           // Matching requests still allowed before a block.
+}
+
 type activity struct {
 	key     clientKey
 	expires uint64        // Elapsed nanoseconds plus lifetime; even the longest duration fits.
@@ -59,15 +67,19 @@ func (t *tracker) hasEntries() bool {
 var sharedTracker = newTracker()
 
 // Most requests only read the table. Take the write lock only when cleanup is due.
-func (t *tracker) isBlocked(key clientKey) bool {
+func (t *tracker) isBlocked(key clientKey) (bool, time.Duration) {
 	t.mu.RLock()
 	if len(t.expiry) == 0 {
 		t.mu.RUnlock()
-		return false
+		return false, 0
 	}
 	now := uint64(t.elapsed())
 	entry := t.groups[key.middleware][key.ip]
 	blocked := entry != nil && entry.count == 0 && now < entry.expires
+	var remaining time.Duration
+	if blocked {
+		remaining = time.Duration(entry.expires - now)
+	}
 	due := now >= t.expiry[0].expires
 	t.mu.RUnlock()
 	if due {
@@ -75,11 +87,11 @@ func (t *tracker) isBlocked(key clientKey) bool {
 		t.expire(now)
 		t.mu.Unlock()
 	}
-	return blocked
+	return blocked, remaining
 }
 
 // Rule matching happens outside the lock. Recheck the ban before recording a hit.
-func (m *middleware) recordScan(key clientKey) bool {
+func (m *middleware) recordScan(key clientKey) scanResult {
 	t := m.tracker
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -93,12 +105,12 @@ func (m *middleware) recordScan(key clientKey) bool {
 
 	if entry == nil {
 		if t.used == t.limit {
-			return true
+			return scanResult{reject: true}
 		}
 		entry = t.add(key)
 	} else {
 		if entry.count == 0 {
-			return true
+			return scanResult{reject: true, blocked: true, remaining: time.Duration(entry.expires - uint64(now))}
 		}
 		before := entry.slots()
 		entry.trim(now - m.window)
@@ -114,7 +126,7 @@ func (m *middleware) recordScan(key clientKey) bool {
 	} else {
 		if entry.count > 0 {
 			if t.used == t.limit {
-				return true // Reject this match only, without extending the entry.
+				return scanResult{reject: true} // Reject this match only, without extending the entry.
 			}
 			previous := &scanTime{at: entry.latest}
 			if entry.last == nil {
@@ -137,7 +149,10 @@ func (m *middleware) recordScan(key clientKey) bool {
 		entry.expires = deadline
 		heap.Fix(&t.expiry, int(entry.index))
 	}
-	return ban
+	if ban {
+		return scanResult{reject: true, blocked: true, remaining: m.blockDuration}
+	}
+	return scanResult{budget: m.threshold - int(entry.count) - 1}
 }
 
 func (t *tracker) add(key clientKey) *activity {
