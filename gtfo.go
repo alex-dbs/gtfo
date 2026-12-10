@@ -27,20 +27,35 @@ func (m *middleware) writeBlock(w http.ResponseWriter) {
 
 // Config sets the scan policy and the optional client IP header.
 type Config struct {
-	Threshold        int      `json:"threshold"`
-	Window           string   `json:"window"`
-	BlockDuration    string   `json:"blockDuration"`
-	StatusCode       int      `json:"statusCode,omitempty"`
-	IPHeader         string   `json:"ipHeader"`
-	Rules            []string `json:"rules,omitempty"`
-	DisabledBuiltins []string `json:"disabledBuiltins,omitempty"`
-	IgnoredIPs       []string `json:"ignoredIPs,omitempty"`
-	IgnoredCIDRs     []string `json:"ignoredCIDRs,omitempty"`
+	Threshold        int          `json:"threshold"`
+	Window           string       `json:"window"`
+	BlockDuration    string       `json:"blockDuration"`
+	StatusCode       int          `json:"statusCode,omitempty"`
+	IPHeader         string       `json:"ipHeader"`
+	Rules            []string     `json:"rules,omitempty"`
+	DisabledBuiltins []string     `json:"disabledBuiltins,omitempty"`
+	IgnoredIPs       []string     `json:"ignoredIPs,omitempty"`
+	IgnoredCIDRs     []string     `json:"ignoredCIDRs,omitempty"`
+	Storage          string       `json:"storage"`
+	Redis            *RedisConfig `json:"redis,omitempty"`
+}
+
+// RedisConfig holds the Redis backend settings. URL is required when Storage is REDIS.
+type RedisConfig struct {
+	URL       string `json:"url"`
+	Timeout   string `json:"timeout,omitempty"`
+	KeyPrefix string `json:"keyPrefix,omitempty"`
 }
 
 // CreateConfig returns the default middleware configuration.
 func CreateConfig() *Config {
-	return &Config{Threshold: 5, Window: "1h", BlockDuration: "24h", StatusCode: http.StatusForbidden}
+	return &Config{
+		Threshold:     5,
+		Window:        "1h",
+		BlockDuration: "24h",
+		StatusCode:    http.StatusForbidden,
+		Storage:       storageMemory,
+	}
 }
 
 type middleware struct {
@@ -54,7 +69,7 @@ type middleware struct {
 	rules         scanRules
 	ipHeaders     []string
 	ignored       ignoreList
-	tracker       *tracker
+	storage       storage
 }
 
 // New creates a Traefik middleware. Routers using the same name share bans.
@@ -98,6 +113,11 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 
 	ipHeaders = append(ipHeaders, forwardedFor)
 
+	store, err := newStorage(config)
+	if err != nil {
+		return nil, err
+	}
+
 	return &middleware{
 		next:          next,
 		name:          name,
@@ -109,7 +129,7 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		rules:         rules,
 		ipHeaders:     ipHeaders,
 		ignored:       ignored,
-		tracker:       sharedTracker,
+		storage:       store,
 	}, nil
 }
 
@@ -222,8 +242,8 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := clientKey{m.name, ip}
-	if m.tracker.hasEntries() {
-		if blocked, remaining := m.tracker.isBlocked(key); blocked {
+	if m.storage.hasEntries() {
+		if blocked, remaining := m.storage.isBlocked(key); blocked {
 			logBlocked(key.ip, remaining)
 			m.writeBlock(w)
 			return
@@ -231,7 +251,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if m.rules.isScan(r.URL.Path) {
-		result := m.recordScan(key)
+		result := m.storage.recordScan(key, m.threshold, m.window, m.blockDuration)
 		if result.reject {
 			if result.blocked {
 				logBlocked(key.ip, result.remaining)

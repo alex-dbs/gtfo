@@ -1,0 +1,167 @@
+package gtfo
+
+import (
+	"encoding/base64"
+	"errors"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// redisScanScript records a scan against the sorted set of pending hits and the ban key.
+// KEYS: 1 scan history, 2 ban. ARGV: 1 threshold, 2 window milliseconds, 3 block milliseconds.
+const redisScanScript = `
+local banTTL = redis.call('PTTL', KEYS[2])
+if banTTL > 0 then
+  return {1, 1, banTTL, 0}
+end
+if banTTL == -1 then
+  return redis.error_reply('gtfo: ban key has no expiry')
+end
+local timer = redis.call('TIME')
+local now = tonumber(timer[1]) * 1000 + math.floor(tonumber(timer[2]) / 1000)
+local window = tonumber(ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
+local count = redis.call('ZCARD', KEYS[1])
+if count + 1 >= tonumber(ARGV[1]) then
+  redis.call('DEL', KEYS[1])
+  redis.call('SET', KEYS[2], '1', 'PX', ARGV[3])
+  return {1, 1, tonumber(ARGV[3]), 0}
+end
+local suffix = count
+while true do
+  local member = timer[1] .. ':' .. timer[2] .. ':' .. suffix
+  if redis.call('ZADD', KEYS[1], 'NX', now, member) == 1 then
+    break
+  end
+  suffix = suffix + 1
+end
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return {0, 0, 0, tonumber(ARGV[1]) - count - 2}
+`
+
+// redisStorage keeps counters and bans in Redis and falls back to memory after the first failure.
+type redisStorage struct {
+	mu       sync.Mutex
+	client   *redisClient
+	config   redisConfig
+	sha      string
+	fallback *tracker
+}
+
+func (s *redisStorage) hasEntries() bool {
+	s.mu.Lock()
+	fallback := s.fallback
+	s.mu.Unlock()
+	if fallback != nil {
+		return fallback.hasEntries()
+	}
+	// Another replica can write a ban at any time, so Redis never uses an empty hint.
+	return true
+}
+
+func (s *redisStorage) isBlocked(key clientKey) (bool, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fallback := s.fallback; fallback != nil {
+		return fallback.isBlocked(key)
+	}
+
+	_, ban := s.keys(key)
+	reply, err := s.client.do("PTTL", ban)
+	if err != nil {
+		return s.latchLocked().isBlocked(key)
+	}
+	ttl, ok := reply.(int64)
+	if !ok || ttl == -1 {
+		return s.latchLocked().isBlocked(key)
+	}
+	if ttl <= 0 {
+		return false, 0
+	}
+	return true, millisecondsDuration(ttl)
+}
+
+func (s *redisStorage) recordScan(key clientKey, threshold int, window, blockDuration time.Duration) scanResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fallback := s.fallback; fallback != nil {
+		return fallback.recordScan(key, threshold, window, blockDuration)
+	}
+
+	scans, ban := s.keys(key)
+	args := []string{
+		"2", scans, ban,
+		strconv.Itoa(threshold),
+		strconv.FormatInt(durationMilliseconds(window), 10),
+		strconv.FormatInt(durationMilliseconds(blockDuration), 10),
+	}
+	reply, err := s.client.do(append([]string{"EVALSHA", s.sha}, args...)...)
+	if err != nil && isNoScript(err) {
+		// EVALSHA did not run the script, so one EVAL is safe.
+		reply, err = s.client.do(append([]string{"EVAL", redisScanScript}, args...)...)
+	}
+
+	result, ok := parseScanReply(reply)
+	if err != nil || !ok {
+		return s.latchLocked().recordScan(key, threshold, window, blockDuration)
+	}
+	return result
+}
+
+// latchLocked switches the entry to memory. The caller holds the lock or owns the entry.
+func (s *redisStorage) latchLocked() *tracker {
+	if s.fallback != nil {
+		return s.fallback
+	}
+	if s.client != nil {
+		s.client.close()
+		s.client = nil
+	}
+	s.fallback = newTracker()
+	log.Printf("gtfo: Redis storage failed; using MEMORY until Traefik restarts")
+	return s.fallback
+}
+
+func (s *redisStorage) keys(key clientKey) (scans, ban string) {
+	base := s.config.keyPrefix + ":v1:" + encodeKeyPart(key.middleware) + ":" + encodeKeyPart(key.ip.String())
+	return base + ":scans", base + ":ban"
+}
+
+func encodeKeyPart(value string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(value))
+}
+
+func isNoScript(err error) bool {
+	var reply redisError
+	return errors.As(err, &reply) && strings.HasPrefix(string(reply), "NOSCRIPT")
+}
+
+func parseScanReply(reply any) (scanResult, bool) {
+	values, ok := reply.([]any)
+	if !ok || len(values) != 4 {
+		return scanResult{}, false
+	}
+
+	var numbers [4]int64
+	for i, value := range values {
+		number, ok := value.(int64)
+		if !ok {
+			return scanResult{}, false
+		}
+		numbers[i] = number
+	}
+
+	result := scanResult{
+		reject:  numbers[0] != 0,
+		blocked: numbers[1] != 0,
+	}
+	if result.blocked {
+		result.remaining = millisecondsDuration(numbers[2])
+	} else {
+		result.budget = int(numbers[3])
+	}
+	return result, true
+}

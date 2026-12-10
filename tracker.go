@@ -91,8 +91,7 @@ func (t *tracker) isBlocked(key clientKey) (bool, time.Duration) {
 }
 
 // Rule matching happens outside the lock. Recheck the ban before recording a hit.
-func (m *middleware) recordScan(key clientKey) scanResult {
-	t := m.tracker
+func (t *tracker) recordScan(key clientKey, threshold int, window, blockDuration time.Duration) scanResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.elapsed() // Read under the lock so concurrent scans stay in time order.
@@ -113,16 +112,16 @@ func (m *middleware) recordScan(key clientKey) scanResult {
 			return scanResult{reject: true, blocked: true, remaining: time.Duration(entry.expires - uint64(now))}
 		}
 		before := entry.slots()
-		entry.trim(now - m.window)
+		entry.trim(now - window)
 		t.used -= before - entry.slots()
 	}
 
-	ban := int(entry.count)+1 >= m.threshold
-	lifetime := m.window
+	ban := int(entry.count)+1 >= threshold
+	lifetime := window
 	if ban {
 		t.used -= entry.slots() - 1
 		entry.clearHistory()
-		lifetime = m.blockDuration
+		lifetime = blockDuration
 	} else {
 		if entry.count > 0 {
 			if t.used == t.limit {
@@ -150,9 +149,9 @@ func (m *middleware) recordScan(key clientKey) scanResult {
 		heap.Fix(&t.expiry, int(entry.index))
 	}
 	if ban {
-		return scanResult{reject: true, blocked: true, remaining: m.blockDuration}
+		return scanResult{reject: true, blocked: true, remaining: blockDuration}
 	}
-	return scanResult{budget: m.threshold - int(entry.count) - 1}
+	return scanResult{budget: threshold - int(entry.count) - 1}
 }
 
 func (t *tracker) add(key clientKey) *activity {

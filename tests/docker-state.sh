@@ -4,6 +4,16 @@ set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 module=$(cd "$root" && go list -m)
 plugin=/plugins-local/src/$module
+backend=${1:-MEMORY}
+
+case "$backend" in
+MEMORY | REDIS) ;;
+*)
+    echo "usage: $0 [MEMORY|REDIS]" >&2
+    exit 1
+    ;;
+esac
+
 test_data=$(ruby -ryaml -rjson -e '
     manifest = YAML.load_file(ARGV[0])
     abort ".traefik.yml: import does not match go.mod" unless manifest.fetch("import") == ARGV[1]
@@ -12,71 +22,221 @@ test_data=$(ruby -ryaml -rjson -e '
     abort ".traefik.yml: testData must be a mapping" unless data.is_a?(Hash)
     puts JSON.generate(data)
 ' "$root/.traefik.yml" "$module")
-container=$(docker run -d -p 127.0.0.1::8100 -v "$root:$plugin:ro" \
-    -e "GTFO_CATALOG_TEST_DATA=$test_data" traefik:3.7.13 \
-    --entrypoints.web.address=:8100 \
-    --experimental.localplugins.gtfo.modulename="$module" \
-    --providers.file.filename="$plugin/tests/docker-state.yml" \
-    --ping=true --ping.manualrouting=true)
+
+network=
+containers=
+redis_container=
+network_created=
+
 cleanup() {
-    if [ "$?" -ne 0 ]; then
-        docker logs "$container" >&2 || :
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        for container in $containers; do
+            echo "--- logs from $container" >&2
+            docker logs "$container" >&2 || :
+        done
+        if [ -n "$redis_container" ]; then
+            echo "--- logs from $redis_container" >&2
+            docker logs "$redis_container" >&2 || :
+        fi
     fi
-    docker rm -f "$container" >/dev/null
+    for container in $containers; do
+        docker rm -f "$container" >/dev/null 2>&1 || :
+    done
+    if [ -n "$redis_container" ]; then
+        docker rm -f "$redis_container" >/dev/null 2>&1 || :
+    fi
+    if [ -n "$network_created" ]; then
+        docker network rm "$network" >/dev/null 2>&1 || :
+    fi
+    exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 # Each curl invocation opens a new connection. Do not retry counted requests.
-status() {
+status_at() {
     curl -q --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 2 \
-        -H "X-Test-Client-IP: $1" "$base$2"
+        -H "X-Test-Client-IP: $2" "$1$3"
 }
 
 wait_ready() {
-    base="http://$(docker port "$container" 8100/tcp)"
     tries=0
-    until [ "$(status 192.0.2.254 /a/ok 2>/dev/null)" = 200 ]; do
+    until [ "$(status_at "$1" 192.0.2.254 /a/ok 2>/dev/null)" = 200 ]; do
         tries=$((tries + 1))
-        if [ "$tries" -ge 60 ]; then
-            echo 'Traefik did not become ready' >&2
+        if [ "$tries" -ge 120 ]; then
+            echo "Traefik at $1 did not become ready" >&2
             return 1
         fi
         sleep 0.25
     done
 }
 
-expect() {
-    expected_status=$1
-    client_ip=$2
-    route_path=$3
-    actual_status=$(status "$client_ip" "$route_path")
-    printf '%s %s: %s (expected %s)\n' "$client_ip" "$route_path" "$actual_status" "$expected_status"
-    [ "$actual_status" = "$expected_status" ]
+expect_at() {
+    actual_status=$(status_at "$2" "$3" "$4")
+    printf '%s %s %s: %s (expected %s)\n' "$2" "$3" "$4" "$actual_status" "$1"
+    [ "$actual_status" = "$1" ]
 }
 
-client=192.0.2.1
-other=192.0.2.2
-ignored=192.0.2.50
-ignored_cidr=198.51.100.1
-wait_ready
-expect 200 "$other" /catalog
-expect 200 "$ignored" /a/marker
-expect 200 "$ignored" /a/marker
-expect 200 "$ignored" /a/ok
-expect 200 "$ignored_cidr" /b/marker
-expect 200 "$ignored_cidr" /b/marker
-expect 200 "$ignored_cidr" /b/ok
-expect 200 "$client" /a/marker
-expect 200 "$client" /b/ok
-expect 403 "$client" /b/marker
-expect 403 "$client" /a/ok
-expect 200 "$other" /a/ok
-expect 200 "$other" /b/marker
+wait_for_redis() {
+    tries=0
+    until [ "$(docker exec "$redis_container" redis-cli -a "$redis_password" --no-auth-warning ping 2>/dev/null)" = PONG ]; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 120 ]; then
+            echo 'Redis did not become ready' >&2
+            return 1
+        fi
+        sleep 0.25
+    done
+}
 
-echo 'Restarting Traefik with one ban and one pending scan'
-docker restart --timeout 1 "$container" >/dev/null
-wait_ready
-expect 200 "$client" /a/ok
-expect 200 "$other" /a/marker
-expect 403 "$other" /b/marker
+check_no_fallback() {
+    for container in "$@"; do
+        if docker logs "$container" 2>&1 | grep -q 'using MEMORY until Traefik restarts'; then
+            echo "unexpected memory fallback in $container while Redis was healthy" >&2
+            return 1
+        fi
+    done
+}
+
+if [ "$backend" = MEMORY ]; then
+    container=$(docker run -d -p 127.0.0.1::8100 -v "$root:$plugin:ro" \
+        -e "GTFO_CATALOG_TEST_DATA=$test_data" \
+        -e GTFO_STORAGE=MEMORY \
+        -e GTFO_REDIS_URL= \
+        -e GTFO_REDIS_TIMEOUT= \
+        -e GTFO_REDIS_PREFIX= \
+        traefik:3.7.13 \
+        --entrypoints.web.address=:8100 \
+        --experimental.localplugins.gtfo.modulename="$module" \
+        --providers.file.filename="$plugin/tests/docker-state.yml" \
+        --ping=true --ping.manualrouting=true)
+    containers=$container
+    base=http://$(docker port "$container" 8100/tcp)
+
+    client=192.0.2.1
+    other=192.0.2.2
+    ignored=192.0.2.50
+    ignored_cidr=198.51.100.1
+    wait_ready "$base"
+    expect_at 200 "$base" "$other" /catalog
+    expect_at 200 "$base" "$ignored" /a/marker
+    expect_at 200 "$base" "$ignored" /a/marker
+    expect_at 200 "$base" "$ignored" /a/ok
+    expect_at 200 "$base" "$ignored_cidr" /b/marker
+    expect_at 200 "$base" "$ignored_cidr" /b/marker
+    expect_at 200 "$base" "$ignored_cidr" /b/ok
+    expect_at 200 "$base" "$client" /a/marker
+    expect_at 200 "$base" "$client" /b/ok
+    expect_at 403 "$base" "$client" /b/marker
+    expect_at 403 "$base" "$client" /a/ok
+    expect_at 200 "$base" "$other" /a/ok
+    expect_at 200 "$base" "$other" /b/marker
+
+    echo 'Restarting Traefik with one ban and one pending scan'
+    docker restart --timeout 1 "$container" >/dev/null
+    base=http://$(docker port "$container" 8100/tcp)
+    wait_ready "$base"
+    expect_at 200 "$base" "$client" /a/ok
+    expect_at 200 "$base" "$other" /a/marker
+    expect_at 403 "$base" "$other" /b/marker
+
+    exit 0
+fi
+
+redis_password=gtfo-test-password
+network=gtfo-state-$$
+network_created=1
+docker network create "$network" >/dev/null
+
+redis_container=$(docker run -d --name "gtfo-redis-$$" --network "$network" --network-alias redis \
+    -p 127.0.0.1::6379 redis:7.4-alpine --requirepass "$redis_password")
+wait_for_redis
+
+start_replica() {
+    docker run -d --name "$1" --network "$network" -p 127.0.0.1::8100 \
+        -v "$root:$plugin:ro" \
+        -e "GTFO_CATALOG_TEST_DATA=$test_data" \
+        -e GTFO_STORAGE=REDIS \
+        -e "GTFO_REDIS_URL=redis://default:$redis_password@redis:6379/3" \
+        -e GTFO_REDIS_TIMEOUT=1s \
+        -e GTFO_REDIS_PREFIX=gtfo-test \
+        traefik:3.7.13 \
+        --entrypoints.web.address=:8100 \
+        --experimental.localplugins.gtfo.modulename="$module" \
+        --providers.file.filename="$plugin/tests/docker-state.yml" \
+        --ping=true --ping.manualrouting=true
+}
+
+replica_a=$(start_replica "gtfo-a-$$")
+containers=$replica_a
+replica_b=$(start_replica "gtfo-b-$$")
+containers="$containers $replica_b"
+base_a=http://$(docker port "$replica_a" 8100/tcp)
+base_b=http://$(docker port "$replica_b" 8100/tcp)
+wait_ready "$base_a"
+wait_ready "$base_b"
+
+host_redis_url="redis://default:$redis_password@$(docker port "$redis_container" 6379/tcp)/3"
+echo 'Running Redis-specific Go tests'
+(cd "$root" && GTFO_TEST_REDIS_URL="$host_redis_url" go test -race -count=1 -run '^TestRedisStorage$' .)
+
+client_a=192.0.2.1
+client_b=192.0.2.2
+
+expect_at 200 "$base_a" "$client_a" /a/marker
+expect_at 403 "$base_b" "$client_a" /a/marker
+expect_at 403 "$base_a" "$client_a" /b/ok
+expect_at 403 "$base_b" "$client_a" /b/ok
+expect_at 200 "$base_a" "$client_b" /a/marker
+
+stored=$(docker exec "$redis_container" redis-cli -a "$redis_password" --no-auth-warning -n 3 \
+    --scan --pattern 'gtfo-test:*' | wc -l | tr -d ' ')
+if [ "$stored" -lt 1 ]; then
+    echo 'Redis holds no key for the shared counters' >&2
+    exit 1
+fi
+check_no_fallback "$replica_a" "$replica_b"
+
+echo 'Restarting both Traefik replicas with one ban and one pending scan'
+docker restart --timeout 1 "$replica_a" "$replica_b" >/dev/null
+base_a=http://$(docker port "$replica_a" 8100/tcp)
+base_b=http://$(docker port "$replica_b" 8100/tcp)
+wait_ready "$base_a"
+wait_ready "$base_b"
+expect_at 403 "$base_a" "$client_b" /a/marker
+expect_at 403 "$base_b" "$client_a" /b/ok
+
+echo 'Stopping Redis to prove the runtime fallback'
+docker stop "$redis_container" >/dev/null
+
+client_c=192.0.2.3
+expect_at 200 "$base_a" "$client_c" /a/marker
+expect_at 403 "$base_a" "$client_c" /a/marker
+expect_at 403 "$base_a" "$client_c" /b/ok
+
+client_d=192.0.2.4
+expect_at 200 "$base_b" "$client_d" /a/marker
+expect_at 403 "$base_b" "$client_d" /a/marker
+expect_at 403 "$base_b" "$client_d" /b/ok
+
+echo 'Checking that each replica has its own fallback state'
+expect_at 200 "$base_b" "$client_c" /a/ok
+expect_at 200 "$base_a" "$client_d" /a/ok
+
+echo 'Restarting replica B while Redis is down'
+docker restart --timeout 1 "$replica_b" >/dev/null
+base_b=http://$(docker port "$replica_b" 8100/tcp)
+wait_ready "$base_b"
+client_e=192.0.2.5
+expect_at 200 "$base_b" "$client_e" /a/marker
+expect_at 403 "$base_b" "$client_e" /a/marker
+expect_at 403 "$base_b" "$client_e" /b/ok
+expect_at 200 "$base_a" "$client_e" /a/ok
+
+echo 'Starting Redis again to prove the fallback is permanent'
+docker start "$redis_container" >/dev/null
+wait_for_redis
+expect_at 403 "$base_a" "$client_c" /b/ok
+expect_at 403 "$base_b" "$client_e" /b/ok
+expect_at 200 "$base_a" "$client_e" /a/ok

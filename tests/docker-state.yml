@@ -10,6 +10,11 @@ http:
           window: 1h
           blockDuration: 24h
           ipHeader: X-Test-Client-IP
+          storage: '{{ env "GTFO_STORAGE" }}'
+          redis:
+            url: '{{ env "GTFO_REDIS_URL" }}'
+            timeout: '{{ env "GTFO_REDIS_TIMEOUT" }}'
+            keyPrefix: '{{ env "GTFO_REDIS_PREFIX" }}'
           ignoredIPs:
             - 192.0.2.50
           ignoredCIDRs:

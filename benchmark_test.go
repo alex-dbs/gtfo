@@ -27,7 +27,7 @@ func newBenchmarkHandler(b *testing.B, config *Config, name string) http.Handler
 	if err != nil {
 		b.Fatal(err)
 	}
-	handler.(*middleware).tracker = newTracker()
+	handler.(*middleware).storage = newTracker()
 	return handler
 }
 
@@ -91,7 +91,7 @@ func BenchmarkTrackedClientInsertion(b *testing.B) {
 	b.ResetTimer()
 	for i := range b.N {
 		if i > 0 && i%trackedClientBatch == 0 {
-			h.(*middleware).tracker = newTracker()
+			h.(*middleware).storage = newTracker()
 		}
 		req.RemoteAddr = addresses[i%trackedClientBatch]
 		w.reset()

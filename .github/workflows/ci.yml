@@ -39,3 +39,6 @@ jobs:
 
       - name: Test catalog configuration and state in Traefik
         run: sh tests/docker-state.sh
+
+      - name: Test shared state through Redis in Traefik
+        run: sh tests/docker-state.sh REDIS
