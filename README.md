@@ -38,6 +38,27 @@ http:
 ```
 
 
+### Redis storage
+
+To share scan history and blocks across Traefik replicas, set `storage` to `REDIS` and add a Redis URL:
+
+```yaml
+http:
+  middlewares:
+    gtfo:
+      plugin:
+        gtfo:
+          storage: REDIS
+          redis:
+            url: redis://redis:6379/0
+            timeout: 1s
+            keyPrefix: traefik:gtfo
+```
+
+`redis.url` is required for Redis storage. Use `rediss://` for TLS. You can put credentials in the URL and the database number in its path. Do not add a query or fragment. `timeout` defaults to `1s`, and `keyPrefix` defaults to `traefik:gtfo`.
+
+If a Redis connection or command fails, GTFO logs the failure and uses memory until Traefik restarts.
+
 | Option             | Default | Meaning                                                        |
 | ------------------ | ------- | -------------------------------------------------------------- |
 | `threshold`        | `5`     | Number of matching requests from one IP before GTFO blocks it. |
@@ -47,6 +68,8 @@ http:
 | `ipHeader`         | none    | Header that carries the client IP, for example `X-Real-IP` or `CF-Connecting-IP`     |
 | `ignoredIPs`       | none    | Client IPs that GTFO never checks.                             |
 | `ignoredCIDRs`     | none    | Client CIDR ranges that GTFO never checks.                     |
+| `storage`          | `MEMORY` | Storage backend for scan history and blocks. Set to `REDIS` to use Redis. |
+| `redis`            | none    | Redis connection settings. Required when `storage` is `REDIS`. |
 | `rules`            | none    | Extra patterns for scan paths.                                 |
 | `disabledBuiltins` | none    | Built-in rules to disable.                                     |
 
@@ -142,4 +165,4 @@ GTFO finds the client IP in this order:
 
 A missing, blank, or invalid address falls through to the next source. Set your edge proxy to overwrite client IP headers. Accept forwarded headers only from trusted proxies with Traefik's `forwardedHeaders.trustedIPs`. Do not use a header that clients can set themselves.
 
-GTFO checks for an active block before matching the path. Only matching requests create scan history. Routers that use the same middleware name share history and blocks. Each Traefik replica keeps its own state, and a restart clears it.
+GTFO checks for an active block before matching the path. Only matching requests create scan history. Routers that use the same middleware name share history and blocks when they use the same storage backend. With `MEMORY` storage, each Traefik replica keeps its own state, and a restart clears it. With `REDIS` storage, replicas that use the same Redis database and key prefix share history and blocks for that middleware name.
