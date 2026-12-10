@@ -23,7 +23,7 @@ func testHandler(t *testing.T, cfg *Config, name string, now func() time.Time, c
 		t.Fatalf("New: %v", err)
 	}
 	if now != nil {
-		h.(*middleware).tracker = newTrackerWithLimit(now, trackerStateLimit)
+		h.(*middleware).storage = newTrackerWithLimit(now, trackerStateLimit)
 	}
 	return h
 }

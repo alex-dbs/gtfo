@@ -21,11 +21,11 @@ func testKey(name string, last byte) clientKey {
 }
 
 func testMiddleware(tr *tracker, threshold int, window, blockDuration time.Duration) *middleware {
-	return &middleware{tracker: tr, threshold: threshold, window: window, blockDuration: blockDuration}
+	return &middleware{storage: tr, threshold: threshold, window: window, blockDuration: blockDuration}
 }
 
 func rejected(m *middleware, key clientKey) bool {
-	return m.recordScan(key).reject
+	return m.storage.recordScan(key, m.threshold, m.window, m.blockDuration).reject
 }
 
 func blocked(tr *tracker, key clientKey) bool {
@@ -193,7 +193,7 @@ func TestServeHTTPAtCapacity(t *testing.T) {
 	var calls atomic.Int32
 	h := testHandler(t, &Config{Threshold: 2, Window: "1m", BlockDuration: "1h"},
 		"capacity-handler", func() time.Time { return now }, &calls)
-	h.(*middleware).tracker = newTrackerWithLimit(func() time.Time { return now }, 1)
+	h.(*middleware).storage = newTrackerWithLimit(func() time.Time { return now }, 1)
 
 	requireStatus(t, testRequest(h, "/x.env", "192.0.2.1:1", nil).Code, http.StatusNoContent, "first matching scan")
 	requireStatus(t, testRequest(h, "/x.env", "192.0.2.2:1", nil).Code, http.StatusForbidden, "matching scan at capacity")
