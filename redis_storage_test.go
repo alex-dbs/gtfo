@@ -153,8 +153,12 @@ func TestRedisStorage(t *testing.T) {
 		if result := second.recordScan(key, 3, time.Minute, time.Hour); result.reject {
 			t.Fatalf("second scan was rejected: %+v", result)
 		}
-		if result := first.recordScan(key, 3, time.Minute, time.Hour); !result.reject || !result.blocked {
-			t.Fatalf("threshold scan = %+v, want a block", result)
+		result := first.recordScan(key, 3, time.Minute, time.Hour)
+		if !result.reject || !result.blocked || !result.newBlock || result.remaining != time.Hour {
+			t.Fatalf("threshold scan = %+v, want a new block lasting %s", result, time.Hour)
+		}
+		if result := second.recordScan(key, 3, time.Minute, time.Hour); !result.reject || !result.blocked || result.newBlock {
+			t.Fatalf("scan during the ban = %+v, want the existing block", result)
 		}
 		for i, store := range []*redisStorage{first, second} {
 			blocked, remaining := store.isBlocked(key)
@@ -166,30 +170,36 @@ func TestRedisStorage(t *testing.T) {
 
 	t.Run("concurrent-burst", func(t *testing.T) {
 		fixture := newRedisFixture(t, "burst", 3)
-		store := fixture.storage()
+		stores := []*redisStorage{fixture.storage(), fixture.storage(), fixture.storage(), fixture.storage()}
 		key := testKey("concurrent-burst", 1)
 
 		const burst = 32
 		results := make(chan scanResult, burst)
 		var wait sync.WaitGroup
-		for range burst {
+		for i := range burst {
 			wait.Add(1)
 			go func() {
 				defer wait.Done()
-				results <- store.recordScan(key, 8, time.Minute, time.Hour)
+				results <- stores[i%len(stores)].recordScan(key, 8, time.Minute, time.Hour)
 			}()
 		}
 		wait.Wait()
 		close(results)
 
-		passed := 0
+		passed, fresh := 0, 0
 		for result := range results {
 			if !result.reject {
 				passed++
 			}
+			if result.newBlock {
+				fresh++
+			}
 		}
 		if passed != 7 {
 			t.Fatalf("passed = %d, want 7", passed)
+		}
+		if fresh != 1 {
+			t.Fatalf("new bans = %d, want 1", fresh)
 		}
 	})
 
@@ -227,16 +237,16 @@ func TestRedisStorage(t *testing.T) {
 			t.Fatalf("wider window scan = %+v, want budget 0", result)
 		}
 		result = store.recordScan(key, 4, time.Minute, time.Hour)
-		if !result.reject || !result.blocked {
-			t.Fatalf("threshold scan = %+v, want a block", result)
+		if !result.reject || !result.blocked || !result.newBlock || result.remaining != time.Hour {
+			t.Fatalf("threshold scan = %+v, want a new block lasting %s", result, time.Hour)
 		}
 
 		if ttl := fixture.intReply("PTTL", ban); ttl <= 0 {
 			t.Fatalf("ban TTL = %d, want a positive expiry", ttl)
 		}
 		before := fixture.intReply("PTTL", ban)
-		if repeated := store.recordScan(key, 4, time.Minute, time.Hour); !repeated.reject || !repeated.blocked {
-			t.Fatalf("repeated scan = %+v, want a block", repeated)
+		if repeated := store.recordScan(key, 4, time.Minute, time.Hour); !repeated.reject || !repeated.blocked || repeated.newBlock {
+			t.Fatalf("repeated scan = %+v, want the existing block", repeated)
 		}
 		if after := fixture.intReply("PTTL", ban); after > before {
 			t.Fatalf("blocked scan extended the ban: %d > %d", after, before)
@@ -331,8 +341,9 @@ func TestRedisStorage(t *testing.T) {
 		if count := fixture.intReply("ZCARD", scans); count != 2 {
 			t.Fatalf("scan count = %d, want 2", count)
 		}
-		if result := run(10000); !result.reject || !result.blocked {
-			t.Fatalf("third scan = %+v, want a block", result)
+		result := run(10000)
+		if !result.reject || !result.blocked || !result.newBlock || result.remaining != time.Hour {
+			t.Fatalf("third scan = %+v, want a new block lasting %s", result, time.Hour)
 		}
 	})
 
@@ -341,14 +352,14 @@ func TestRedisStorage(t *testing.T) {
 		store := fixture.storage()
 
 		result := store.recordScan(testKey("durations-short", 1), 1, time.Nanosecond, time.Nanosecond)
-		if !result.reject || !result.blocked || result.remaining != time.Millisecond {
-			t.Fatalf("sub-millisecond ban = %+v, want 1ms remaining", result)
+		if !result.reject || !result.blocked || !result.newBlock || result.remaining != time.Millisecond {
+			t.Fatalf("sub-millisecond ban = %+v, want a new block lasting %s", result, time.Millisecond)
 		}
 
 		const maximum = time.Duration(1<<63 - 1)
 		result = store.recordScan(testKey("durations-max", 2), 1, maximum, maximum)
-		if !result.reject || !result.blocked || result.remaining != maximum {
-			t.Fatalf("maximum ban = %+v, want %s remaining", result, maximum)
+		if !result.reject || !result.blocked || !result.newBlock || result.remaining != maximum {
+			t.Fatalf("maximum ban = %+v, want a new block lasting %s", result, maximum)
 		}
 	})
 

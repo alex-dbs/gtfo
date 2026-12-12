@@ -70,6 +70,7 @@ type middleware struct {
 	ipHeaders     []string
 	ignored       ignoreList
 	storage       storage
+	logger        *logger
 }
 
 // New creates a Traefik middleware. Routers using the same name share bans.
@@ -130,6 +131,7 @@ func New(_ context.Context, next http.Handler, config *Config, name string) (htt
 		ipHeaders:     ipHeaders,
 		ignored:       ignored,
 		storage:       store,
+		logger:        sharedLogger,
 	}, nil
 }
 
@@ -207,10 +209,6 @@ func (m *middleware) clientIP(r *http.Request) (netip.Addr, error) {
 	return netip.ParseAddr(host)
 }
 
-func logBlocked(ip netip.Addr, remaining time.Duration) {
-	log.Printf("gtfo: blocked %s for %s", ip, remaining.Round(time.Second))
-}
-
 func (m *middleware) isIgnored(ip netip.Addr) bool {
 	for _, addr := range m.ignored.ips {
 		if addr == ip {
@@ -244,7 +242,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := clientKey{m.name, ip}
 	if m.storage.hasEntries() {
 		if blocked, remaining := m.storage.isBlocked(key); blocked {
-			logBlocked(key.ip, remaining)
+			m.logger.block(key.ip, r.URL.Path, remaining, false)
 			m.writeBlock(w)
 			return
 		}
@@ -254,14 +252,14 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result := m.storage.recordScan(key, m.threshold, m.window, m.blockDuration)
 		if result.reject {
 			if result.blocked {
-				logBlocked(key.ip, result.remaining)
+				m.logger.block(key.ip, r.URL.Path, result.remaining, result.newBlock)
 			} else {
 				log.Printf("gtfo: dropped scan from %s: tracker is full", key.ip)
 			}
 			m.writeBlock(w)
 			return
 		}
-		log.Printf("gtfo: scan matched %s, budget remaining %d", key.ip, result.budget)
+		m.logger.scan(key.ip, r.URL.Path, result.budget)
 	}
 
 	m.next.ServeHTTP(w, r)

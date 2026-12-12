@@ -27,6 +27,7 @@ type scanTime struct {
 type scanResult struct {
 	reject    bool          // Answer with 403.
 	blocked   bool          // Reject is due to a block rather than table capacity.
+	newBlock  bool          // This scan created the block.
 	remaining time.Duration // Block time left when blocked.
 	budget    int           // Matching requests still allowed before a block.
 }
@@ -149,7 +150,7 @@ func (t *tracker) recordScan(key clientKey, threshold int, window, blockDuration
 		heap.Fix(&t.expiry, int(entry.index))
 	}
 	if ban {
-		return scanResult{reject: true, blocked: true, remaining: blockDuration}
+		return scanResult{reject: true, blocked: true, newBlock: true, remaining: blockDuration}
 	}
 	return scanResult{budget: threshold - int(entry.count) - 1}
 }
