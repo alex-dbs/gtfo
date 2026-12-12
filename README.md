@@ -11,7 +11,7 @@ experimental:
   plugins:
     gtfo:
       moduleName: github.com/alex-dbs/gtfo
-      version: v0.2.0
+      version: v0.2.1
 ```
 
 Restart Traefik to download and load the plugin. You do not need to copy or mount the source.
@@ -87,7 +87,7 @@ services:
     command:
       - --providers.docker
       - --experimental.plugins.gtfo.modulename=github.com/alex-dbs/gtfo
-      - --experimental.plugins.gtfo.version=v0.2.0
+      - --experimental.plugins.gtfo.version=v0.2.1
   app:
     labels:
       - traefik.http.routers.app.rule=Host(`example.com`)
