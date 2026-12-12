@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"regexp/syntax"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -112,7 +113,109 @@ func TestRulesMatchDecodedPathAndIgnoreQuery(t *testing.T) {
 
 	requireStatus(t, testRequest(h, "/exports%2f123/reports/archive?download=1", "192.0.2.50:1", nil).Code, http.StatusForbidden, "decoded regex path beyond suffix")
 	requireStatus(t, testRequest(h, "/exports/abc/report?next=/exports/123/", "192.0.2.51:1", nil).Code, http.StatusNoContent, "regex mismatch despite matching query")
+	requireStatus(t, testRequest(h, "/app/exports/123/reports/archive", "192.0.2.57:1", nil).Code, http.StatusNoContent, "anchored custom rule does not match nested path")
 	requireStatus(t, testRequest(h, "/prod.env?download=1", "192.0.2.52:1", nil).Code, http.StatusForbidden, "still-active builtin")
+}
+
+func TestConfigFileExtensions(t *testing.T) {
+	rules, err := newScanRules(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		".env", "app/aws.env", "credentials", "gcp_credentials", "cluster_credentials", "bedrock-credentials",
+		"secrets", "serviceAccountKey", "firebase-adminsdk", "google-services",
+		"aws", "azure", "vertex", "vertex-ai", "google-ai", "azure-openai", "sendgrid", "hubspot",
+		".claude/settings", ".mcp", "mcp", "opencode",
+	} {
+		for _, ext := range []string{".json", ".yml", ".yaml"} {
+			path := "/" + name + ext
+			if !rules.isScan(path) {
+				t.Errorf("missed scan path %q", path)
+			}
+		}
+	}
+}
+
+func TestDotlessRuleSelection(t *testing.T) {
+	tests := []struct {
+		disabled string
+		custom   string
+		path     string
+		want     bool
+	}{
+		// Disabling a built-in drops both its dotted rules and its dotless paths.
+		{"cloud-credentials", "", "/bedrock-credentials", false},
+		{"cloud-credentials", "", "/secrets.json", false},
+		{"cloud-credentials", "", "/actuator/env", true},
+		{"cloud-credentials", "", "/actuator/heapdump", true},
+		{"spring-actuator", "", "/actuator/env", false},
+		{"spring-actuator", "", "/actuator/configprops", false},
+		{"spring-actuator", "", "/bedrock-credentials", true},
+		{"spring-actuator", "", "/secrets.json", true},
+		// Custom dotless rules still match paths of disabled built-ins.
+		{"cloud-credentials", `^/bedrock-credentials$`, "/bedrock-credentials", true},
+		{"spring-actuator", `^/actuator/env$`, "/actuator/env", true},
+		{"cloud-credentials", `^/custom-dotless$`, "/custom-dotless", true},
+		// Near misses of enabled dotless built-ins stay unmatched.
+		{"", "", "/bedrock-credentials/", false},
+		{"", "", "/xbedrock-credentials", false},
+		{"", "", "/Bedrock-credentials", false},
+		{"", "", "/actuator", false},
+		{"", "", "/actuator/", false},
+		{"", "", "/actuator/envs", false},
+		{"", "", "/Actuator/env", false},
+		{"", "", "/actuator/env/x", false},
+	}
+	for _, tt := range tests {
+		var disabled, custom []string
+		if tt.disabled != "" {
+			disabled = []string{tt.disabled}
+		}
+		if tt.custom != "" {
+			custom = []string{tt.custom}
+		}
+		rules, err := newScanRules(custom, disabled)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := rules.isScan(tt.path); got != tt.want {
+			t.Errorf("disabled=%q custom=%q isScan(%q) = %t, want %t", tt.disabled, tt.custom, tt.path, got, tt.want)
+		}
+	}
+}
+
+func TestRequiresDot(t *testing.T) {
+	tests := []struct {
+		pattern string
+		want    bool
+	}{
+		{`\.env`, true},
+		{`\.`, true},
+		{`.`, false},
+		{`(a\.b|c\.d)`, true},
+		{`(a\.b|cd)`, false},
+		{`(\.b)?`, false},
+		{`(\.b)*`, false},
+		{`(\.b)+`, true},
+		{`(\.b){0,2}`, false},
+		{`(\.b){2}`, true},
+		{`(\.)`, true},
+		{`(\.)?`, false},
+		// [.] folds to a literal dot; a multi-rune class does not.
+		{`[.]`, true},
+		{`[a-z]`, false},
+		{`(foo|bar)\.json`, true},
+	}
+	for _, tt := range tests {
+		re, err := syntax.Parse(tt.pattern, syntax.Perl)
+		if err != nil {
+			t.Fatalf("syntax.Parse(%q): %v", tt.pattern, err)
+		}
+		if got := requiresDot(re); got != tt.want {
+			t.Errorf("requiresDot(%q) = %t, want %t", tt.pattern, got, tt.want)
+		}
+	}
 }
 
 func TestConservativeBuiltinBoundaries(t *testing.T) {
@@ -120,11 +223,16 @@ func TestConservativeBuiltinBoundaries(t *testing.T) {
 		path string
 		want int
 	}{
+		{"/aws.env.", http.StatusNoContent},
 		{"/prod.env", http.StatusForbidden},
 		{"/app/.env.production.local", http.StatusForbidden},
 		{"/.env.php.bak", http.StatusForbidden},
 		{"/.env_bak", http.StatusForbidden},
 		{"/.env~", http.StatusForbidden},
+		{"/.flaskenv", http.StatusForbidden},
+		{"/gemini.env", http.StatusForbidden},
+		{"/smtp.env", http.StatusForbidden},
+		{"/aws.env.json", http.StatusForbidden},
 		{"/.env.vault", http.StatusForbidden},
 		{"/.git/HEAD", http.StatusForbidden},
 		{"/.git/config", http.StatusForbidden},
@@ -146,6 +254,11 @@ func TestConservativeBuiltinBoundaries(t *testing.T) {
 		{"/web.config.bak", http.StatusForbidden},
 		{"/web.config~", http.StatusForbidden},
 		{"/.bash_history", http.StatusForbidden},
+		{"/home/user/.bash_history", http.StatusForbidden},
+		{"/home/user/.bash_history.old", http.StatusNoContent},
+		{"/home/user/backup.bash_history", http.StatusNoContent},
+		{"/home/user/.bash_history/", http.StatusNoContent},
+		{"/home/user/notes.txt?next=/.bash_history", http.StatusNoContent},
 		{"/.zsh_history", http.StatusForbidden},
 		{"/.bashrc", http.StatusForbidden},
 		{"/.zshrc", http.StatusForbidden},
@@ -160,11 +273,37 @@ func TestConservativeBuiltinBoundaries(t *testing.T) {
 		{"/configuration.php.bak", http.StatusForbidden},
 		{"/.s3cfg", http.StatusForbidden},
 		{"/.gitconfig", http.StatusForbidden},
+		{"/credentials.json", http.StatusForbidden},
+		{"/gcp_credentials.json", http.StatusForbidden},
+		{"/cluster_credentials.json", http.StatusForbidden},
+		{"/bedrock-credentials", http.StatusForbidden},
+		{"/app/bedrock-credentials", http.StatusForbidden},
+		{"/bedrock-credentials.json", http.StatusForbidden},
+		{"/secrets.yml", http.StatusForbidden},
+		{"/secrets.yaml", http.StatusForbidden},
 		{"/serviceAccountKey.json", http.StatusForbidden},
 		{"/firebase-adminsdk.json", http.StatusForbidden},
 		{"/google-services.json", http.StatusForbidden},
 		{"/secrets.json", http.StatusForbidden},
-		{"/config/secrets.yml", http.StatusForbidden},
+		{"/s3.key", http.StatusForbidden},
+		{"/s3.secret", http.StatusForbidden},
+		{"/.aws/config", http.StatusForbidden},
+		{"/aws.json", http.StatusForbidden},
+		{"/azure.yaml", http.StatusForbidden},
+		{"/aws-bedrock.yml", http.StatusForbidden},
+		{"/amplify.yaml", http.StatusForbidden},
+		{"/serverless.yaml", http.StatusForbidden},
+		{"/sam-template.yaml", http.StatusForbidden},
+		{"/google-ai.json", http.StatusForbidden},
+		{"/vertex.json", http.StatusForbidden},
+		{"/vertex-ai.json", http.StatusForbidden},
+		{"/azure-openai.json", http.StatusForbidden},
+		{"/sendgrid.json", http.StatusForbidden},
+		{"/hubspot.yml", http.StatusForbidden},
+		{"/.mcp.json", http.StatusForbidden},
+		{"/mcp.json", http.StatusForbidden},
+		{"/opencode.json", http.StatusForbidden},
+		{"/.claude/settings.json", http.StatusForbidden},
 		{"/terraform.tfstate", http.StatusForbidden},
 		{"/terraform.tfstate.backup", http.StatusForbidden},
 		{"/secrets.tfvars", http.StatusForbidden},
@@ -173,40 +312,48 @@ func TestConservativeBuiltinBoundaries(t *testing.T) {
 		{"/actuator/configprops", http.StatusForbidden},
 		{"/actuator/mappings", http.StatusForbidden},
 		{"/actuator/heapdump", http.StatusForbidden},
+		{"/app/actuator/env", http.StatusForbidden},
 		{"/.svn/entries", http.StatusForbidden},
 		{"/.env.example", http.StatusNoContent},
 		{"/.env.sample", http.StatusNoContent},
 		{"/.env.template", http.StatusNoContent},
 		{"/.env.js", http.StatusNoContent},
 		{"/.env.php", http.StatusNoContent},
+		{"/app/gemini.env.bak", http.StatusNoContent},
 		{"/assets/app.js", http.StatusNoContent},
 		{"/config/database.yml", http.StatusNoContent},
 		{"/.git/objects/ab/cdef", http.StatusNoContent},
 		{"/.git", http.StatusNoContent},
-		{"/app/.git/HEAD", http.StatusNoContent},
-		{"/app/.aws/credentials", http.StatusNoContent},
-		{"/app/.netrc", http.StatusNoContent},
+		{"/app/.git/HEAD", http.StatusForbidden},
+		{"/app/.aws/credentials", http.StatusForbidden},
+		{"/app/.netrc", http.StatusForbidden},
 		{"/.ssh/id_rsa.pub", http.StatusNoContent},
-		{"/.aws/config", http.StatusNoContent},
+		{"/app/aws.json", http.StatusForbidden},
+		{"/app/amplify.yaml", http.StatusForbidden},
+		{"/aws.json.bak", http.StatusNoContent},
+		{"/opencode.jsonc", http.StatusNoContent},
+		{"/mcp_servers.json", http.StatusNoContent},
+		{"/app/.mcp.json", http.StatusForbidden},
+		{"/app/.claude/settings.json", http.StatusForbidden},
 		{"/wp-config.php", http.StatusNoContent},
 		{"/wp-config.php.bak", http.StatusNoContent},
 		{"/web.config", http.StatusNoContent},
 		{"/wp-config.php.txt", http.StatusNoContent},
 		{"/web.config.txt", http.StatusNoContent},
 		{"/.env/", http.StatusNoContent},
-		{"/app/.bashrc", http.StatusNoContent},
+		{"/app/.bashrc", http.StatusForbidden},
 		{"/.bash_profile", http.StatusNoContent},
 		{"/index.php", http.StatusNoContent},
-		{"/app/index.php.bak", http.StatusNoContent},
+		{"/app/index.php.bak", http.StatusForbidden},
 		{"/index.php.bak.txt", http.StatusNoContent},
-		{"/app/.s3cfg", http.StatusNoContent},
-		{"/api/serviceAccountKey.json", http.StatusNoContent},
-		{"/secrets.yml", http.StatusNoContent},
-		{"/config/secrets.json", http.StatusNoContent},
-		{"/terraform.tfstate.d/app", http.StatusNoContent},
+		{"/app/.s3cfg", http.StatusForbidden},
+		{"/api/serviceAccountKey.json", http.StatusForbidden},
+		{"/app/gcp_credentials.json", http.StatusForbidden},
+		{"/config/secrets.json", http.StatusForbidden},
+		{"/app/terraform.tfstate.backup", http.StatusForbidden},
 		{"/actuator/health", http.StatusNoContent},
 		{"/actuator/env/", http.StatusNoContent},
-		{"/app/.svn/entries", http.StatusNoContent},
+		{"/app/.svn/entries", http.StatusForbidden},
 	}
 	var calls atomic.Int32
 	cfg := CreateConfig()
@@ -230,9 +377,11 @@ func TestEachBuiltinCanBeDisabledIndependently(t *testing.T) {
 		{"git-metadata", "/.git/HEAD", "/prod.env"},
 		{"credential-files", "/.aws/credentials", "/prod.env"},
 		{"config-backup", "/web.config.bak", "/prod.env"},
-		{"shell-files", "/.bashrc", "/prod.env"},
+		{"shell-files", "/home/user/.bash_history", "/prod.env"},
 		{"php-backups", "/index.php.bak", "/prod.env"},
 		{"cloud-credentials", "/secrets.json", "/prod.env"},
+		{"cloud-config", "/aws.json", "/prod.env"},
+		{"agent-config", "/mcp.json", "/prod.env"},
 		{"terraform", "/terraform.tfstate", "/prod.env"},
 		{"spring-actuator", "/actuator/env", "/prod.env"},
 		{"svn-metadata", "/.svn/entries", "/prod.env"},
@@ -275,7 +424,7 @@ func TestDisablingAllBuiltinsDoesNotChangeDefaultMiddleware(t *testing.T) {
 	var disabledCalls, defaultCalls atomic.Int32
 	cfg := CreateConfig()
 	cfg.Threshold = 1
-	cfg.DisabledBuiltins = []string{".env", ".env.vault", "git-metadata", "credential-files", "config-backup", "shell-files", "php-backups", "cloud-credentials", "terraform", "spring-actuator", "svn-metadata"}
+	cfg.DisabledBuiltins = []string{".env", ".env.vault", "git-metadata", "credential-files", "config-backup", "shell-files", "php-backups", "cloud-credentials", "cloud-config", "agent-config", "terraform", "spring-actuator", "svn-metadata"}
 	disabled := testHandler(t, cfg, "disabled-builtins", time.Now, &disabledCalls)
 
 	baselineConfig := CreateConfig()
@@ -290,6 +439,8 @@ func TestDisablingAllBuiltinsDoesNotChangeDefaultMiddleware(t *testing.T) {
 	requireStatus(t, testRequest(disabled, "/.bashrc", "192.0.2.70:1", nil).Code, http.StatusNoContent, "disabled shell-files")
 	requireStatus(t, testRequest(disabled, "/index.php.bak", "192.0.2.71:1", nil).Code, http.StatusNoContent, "disabled php-backups")
 	requireStatus(t, testRequest(disabled, "/secrets.json", "192.0.2.72:1", nil).Code, http.StatusNoContent, "disabled cloud-credentials")
+	requireStatus(t, testRequest(disabled, "/aws.json", "192.0.2.82:1", nil).Code, http.StatusNoContent, "disabled cloud-config")
+	requireStatus(t, testRequest(disabled, "/mcp.json", "192.0.2.83:1", nil).Code, http.StatusNoContent, "disabled agent-config")
 	requireStatus(t, testRequest(disabled, "/terraform.tfstate", "192.0.2.73:1", nil).Code, http.StatusNoContent, "disabled terraform")
 	requireStatus(t, testRequest(disabled, "/actuator/env", "192.0.2.74:1", nil).Code, http.StatusNoContent, "disabled spring-actuator")
 	requireStatus(t, testRequest(disabled, "/.svn/entries", "192.0.2.75:1", nil).Code, http.StatusNoContent, "disabled svn-metadata")
@@ -301,11 +452,13 @@ func TestDisablingAllBuiltinsDoesNotChangeDefaultMiddleware(t *testing.T) {
 	requireStatus(t, testRequest(baseline, "/.bashrc", "192.0.2.76:1", nil).Code, http.StatusForbidden, "default shell-files")
 	requireStatus(t, testRequest(baseline, "/index.php.bak", "192.0.2.77:1", nil).Code, http.StatusForbidden, "default php-backups")
 	requireStatus(t, testRequest(baseline, "/secrets.json", "192.0.2.78:1", nil).Code, http.StatusForbidden, "default cloud-credentials")
+	requireStatus(t, testRequest(baseline, "/aws.json", "192.0.2.84:1", nil).Code, http.StatusForbidden, "default cloud-config")
+	requireStatus(t, testRequest(baseline, "/mcp.json", "192.0.2.85:1", nil).Code, http.StatusForbidden, "default agent-config")
 	requireStatus(t, testRequest(baseline, "/terraform.tfstate", "192.0.2.79:1", nil).Code, http.StatusForbidden, "default terraform")
 	requireStatus(t, testRequest(baseline, "/actuator/env", "192.0.2.80:1", nil).Code, http.StatusForbidden, "default spring-actuator")
 	requireStatus(t, testRequest(baseline, "/.svn/entries", "192.0.2.81:1", nil).Code, http.StatusForbidden, "default svn-metadata")
-	if got := disabledCalls.Load(); got != 11 {
-		t.Fatalf("disabled middleware handler calls = %d, want 11", got)
+	if got := disabledCalls.Load(); got != 13 {
+		t.Fatalf("disabled middleware handler calls = %d, want 13", got)
 	}
 	if got := defaultCalls.Load(); got != 0 {
 		t.Fatalf("default middleware handler calls = %d, want 0", got)
