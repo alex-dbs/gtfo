@@ -181,6 +181,10 @@ host_redis_url="redis://default:$redis_password@$(docker port "$redis_container"
 echo 'Running Redis-specific Go tests'
 (cd "$root" && GTFO_TEST_REDIS_URL="$host_redis_url" go test -race -count=1 -run '^TestRedisStorage$' .)
 
+# The Go test loads the Lua script into Redis. Clear it so the Traefik requests
+# below exercise the NOSCRIPT path and the EVAL fallback.
+docker exec "$redis_container" redis-cli -a "$redis_password" --no-auth-warning SCRIPT FLUSH >/dev/null
+
 client_a=192.0.2.1
 client_b=192.0.2.2
 

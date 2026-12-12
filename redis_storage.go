@@ -2,7 +2,6 @@ package gtfo
 
 import (
 	"encoding/base64"
-	"errors"
 	"log"
 	"strconv"
 	"strings"
@@ -134,9 +133,10 @@ func encodeKeyPart(value string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(value))
 }
 
+// Traefik's Yaegi runtime panics when errors.As inspects the interpreted
+// redisError type because reflection cannot see its methods.
 func isNoScript(err error) bool {
-	var reply redisError
-	return errors.As(err, &reply) && strings.HasPrefix(string(reply), "NOSCRIPT")
+	return err != nil && strings.HasPrefix(err.Error(), "NOSCRIPT")
 }
 
 func parseScanReply(reply any) (scanResult, bool) {
