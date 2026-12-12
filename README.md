@@ -103,19 +103,23 @@ For list options, put a comma-separated value in the label, for example `traefik
 
 GTFO matches the decoded URL path without the query string. Matching is case-sensitive. A request counts once, even when several rules match. A match does not prove intent.
 
+Built-in rules match complete path suffixes at any depth. For example, `/.bashrc` also matches `/home/user/.bashrc`. Partial filenames and extra trailing path components do not match.
+
 The built-in rules are:
 
-- `.env` matches paths that end in `.env` and dotfiles with a known `.env` profile or backup suffix at any depth. For example, `/app/.env.production`, `/app/.env.local.bak`, and `/.env.php.bak` match. `/app/.env.php`, `/app/.env.example`, and `/assets/.env.js` do not.
+- `.env` matches paths that end in `.env`, `.env.config`, `.flaskenv`, `.env.json`, `.env.yml`, or `.env.yaml`, and dotfiles with a known `.env` profile or backup suffix at any depth. For example, `/app/.env.production`, `/gemini.env`, `/smtp.env`, `/aws.env.json`, and `/.env.php.bak` match. `/app/.env.php`, `/app/.env.example`, and `/assets/.env.js` do not.
 - `.env.vault` matches paths that end in `.env.vault`. It does not match `.ENV.VAULT`.
-- `git-metadata` matches selected paths under `/.git/`, such as `/.git/HEAD`. It does not match `/.git/config/extra`.
-- `credential-files` matches `/.aws/credentials`, the `/.ssh/id_*` private keys, `/.git-credentials`, `/.gitconfig`, `/.netrc`, `/.pgpass`, `/.htpasswd`, and `/.s3cfg` at the root, plus their backups. It does not match public keys such as `/.ssh/id_rsa.pub`.
-- `config-backup` matches backups of `/web.config`, such as `/web.config.bak`. The live `/web.config` file, `/wp-config.php`, and `/wp-config.php.bak` do not match.
-- `shell-files` matches `/.bash_history`, `/.bashrc`, `/.profile`, `/.zsh_history`, and `/.zshrc` at the root. It does not match `/.bash_profile` or `/app/.bashrc`.
-- `php-backups` matches backups of `/index.php`, `/database.php`, `/settings.php`, `/configuration.php`, and `/config.inc.php` with a suffix such as `.bak`, `.old`, `.save`, or `.txt`. For example, `/index.php.bak` and `/config.inc.php.bak` match. The live `/index.php` and `/app/index.php.bak` do not.
-- `cloud-credentials` matches the root-level `/serviceAccountKey.json`, `/firebase-adminsdk.json`, `/google-services.json`, and `/secrets.json`, plus `/config/secrets.yml`.
-- `terraform` matches `/terraform.tfstate`, `/terraform.tfvars`, and `/secrets.tfvars`, plus backups such as `/terraform.tfstate.backup`.
-- `spring-actuator` matches `/actuator/env`, `/actuator/configprops`, `/actuator/mappings`, and `/actuator/heapdump`. It does not match `/actuator/health`.
-- `svn-metadata` matches `/.svn/entries` at the root.
+- `git-metadata` matches selected `/.git/` path suffixes, such as `/.git/HEAD`. It does not match `/.git/config/extra`.
+- `credential-files` matches `/.aws/credentials`, `/.aws/cli/cache`, `/.ssh/id_*` private keys, `/.git-credentials`, `/.gitconfig`, `/.netrc`, `/.pgpass`, `/.htpasswd`, and `/.s3cfg`, plus their backups. It does not match public keys such as `/.ssh/id_rsa.pub`.
+- `config-backup` matches backups of `/web.config`, such as `/web.config.bak`. For example, `/app/web.config.bak` matches; the live `/web.config`, `/wp-config.php`, and `/wp-config.php.bak` do not.
+- `shell-files` matches paths ending in `/.bash_history`, `/.bashrc`, `/.profile`, `/.zsh_history`, or `/.zshrc`. For example, `/home/user/.bash_history` matches, but `/home/user/.bash_history.old` and `/home/user/.bash_history/extra` do not. It does not match `/.bash_profile`.
+- `php-backups` matches backups of `/index.php`, `/database.php`, `/settings.php`, `/configuration.php`, and `/config.inc.php` with a suffix such as `.bak`, `.old`, `.save`, or `.txt`. For example, `/app/index.php.bak` and `/config.inc.php.bak` match. The live `/index.php` does not.
+- `cloud-credentials` matches paths ending in `credentials.json`, `credentials.yml`, or `credentials.yaml`. Prefixes can contain lowercase letters, digits, hyphens, and underscores. The same extensions apply to `secrets`, `serviceAccountKey`, `service-account`, `firebase-adminsdk`, `firebase-key`, `google-services`, `google-key`, `gcp-sa`, `gcp-key`, `apikeys`, and `sa`. It also matches `/bedrock/credentials`, `/bedrock-credentials`, and `/secrets.txt`.
+- `cloud-config` matches `/.aws/config`, `/s3.key`, and `/s3.secret`. It also matches `.azure-pipelines`, `aws-bedrock`, `amplify`, `serverless`, and `sam-template` with `.yml` or `.yaml`, and `.json`, `.yml`, or `.yaml` for `aws`, `azure`, `vertex`, `vertex-ai`, `google-ai`, `azure-openai`, `sendgrid`, `hubspot`, and `vercel`. For example, `/app/aws.json` matches, but `/aws.json.bak` does not.
+- `agent-config` matches paths ending in `/.claude/settings`, `/.mcp`, `/mcp`, or `/opencode` with a `.json`, `.yml`, or `.yaml` extension. It does not match `/mcp_servers.json`.
+- `terraform` matches paths ending in `/terraform.tfstate`, `/terraform.tfvars`, or `/secrets.tfvars`, plus backups such as `/terraform.tfstate.backup`.
+- `spring-actuator` matches paths ending in `/actuator/env`, `/actuator/configprops`, `/actuator/mappings`, or `/actuator/heapdump`. It does not match `/actuator/health`.
+- `svn-metadata` matches paths ending in `/.svn/entries`.
 
 To add your own patterns, list them under `rules`:
 
@@ -133,6 +137,22 @@ disabledBuiltins: [".env"]
 ```
 
 Disabling one rule leaves the others active. A custom rule can still match a path after you disable a built-in rule. List every built-in ID to use only your rules.
+
+## Performance
+
+GTFO checks the path of every request.
+
+These times come from Go benchmarks on an Apple M4 Pro with Go 1.27.3:
+
+| Path | Time per check |
+| ---- | -------------- |
+| `/health` | 4 ns |
+| `/api/users/42` | 8 ns |
+| `/home/alice/projects/app/.bash_history` | 11 ns |
+| `/assets/app.js` | 20 ns |
+| `/api/secrets.json` | 26 ns |
+
+Each check allocates no memory. Run `go test -run '^$' -bench BenchmarkRuleEvaluation` to repeat the measurement.
 
 ## Ignoring clients
 
