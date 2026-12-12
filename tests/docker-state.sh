@@ -99,6 +99,44 @@ check_no_fallback() {
     done
 }
 
+# Plugin output is timestamped and split across stdout and stderr. Match the
+# message as a fixed substring so the logged prefix does not matter.
+container_logs() {
+    docker logs "$1" 2>&1
+}
+
+# Match both fixed fragments on one line without depending on the block duration.
+log_matches() {
+    if [ -n "${3-}" ]; then
+        container_logs "$1" | grep -F -- "$2" | grep -Fq -- "$3"
+    else
+        container_logs "$1" | grep -Fq -- "$2"
+    fi
+}
+
+wait_for_log() {
+    tries=0
+    until log_matches "$1" "$2" "${3-}"; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 120 ]; then
+            if [ -n "${3-}" ]; then
+                echo "log entry matching both '$2' and '$3' did not appear in $1" >&2
+            else
+                echo "log line did not appear in $1: $2" >&2
+            fi
+            return 1
+        fi
+        sleep 0.25
+    done
+}
+
+expect_no_blocked() {
+    if log_matches "$1" "gtfo: blocked $2 for " ", path \"$3\""; then
+        echo "repeated block was not suppressed in $1 for $2 on $3" >&2
+        return 1
+    fi
+}
+
 if [ "$backend" = MEMORY ]; then
     container=$(docker run -d -p 127.0.0.1::8100 -v "$root:$plugin:ro" \
         -e "GTFO_CATALOG_TEST_DATA=$test_data" \
@@ -127,11 +165,16 @@ if [ "$backend" = MEMORY ]; then
     expect_at 200 "$base" "$ignored_cidr" /b/marker
     expect_at 200 "$base" "$ignored_cidr" /b/ok
     expect_at 200 "$base" "$client" /a/marker
+    wait_for_log "$container" "gtfo: scan matched $client for \"/a/marker\", budget remaining 0"
     expect_at 200 "$base" "$client" /b/ok
     expect_at 403 "$base" "$client" /b/marker
+    wait_for_log "$container" "gtfo: blocked $client for " ", path \"/b/marker\""
+    # The ban and its log are shared across the routers; this repeat is suppressed.
     expect_at 403 "$base" "$client" /a/ok
     expect_at 200 "$base" "$other" /a/ok
     expect_at 200 "$base" "$other" /b/marker
+    wait_for_log "$container" "gtfo: scan matched $other for \"/b/marker\", budget remaining 0"
+    expect_no_blocked "$container" "$client" /a/ok
 
     echo 'Restarting Traefik with one ban and one pending scan'
     docker restart --timeout 1 "$container" >/dev/null
@@ -139,7 +182,9 @@ if [ "$backend" = MEMORY ]; then
     wait_ready "$base"
     expect_at 200 "$base" "$client" /a/ok
     expect_at 200 "$base" "$other" /a/marker
+    wait_for_log "$container" "gtfo: scan matched $other for \"/a/marker\", budget remaining 0"
     expect_at 403 "$base" "$other" /b/marker
+    wait_for_log "$container" "gtfo: blocked $other for " ", path \"/b/marker\""
 
     exit 0
 fi
@@ -189,10 +234,16 @@ client_a=192.0.2.1
 client_b=192.0.2.2
 
 expect_at 200 "$base_a" "$client_a" /a/marker
+wait_for_log "$replica_a" "gtfo: scan matched $client_a for \"/a/marker\", budget remaining 0"
 expect_at 403 "$base_b" "$client_a" /a/marker
+wait_for_log "$replica_b" "gtfo: blocked $client_a for " ", path \"/a/marker\""
+# Replica A logs this first block for the client. Replica B has already logged
+# the new ban, so its own repeat is checked after the re-ban below.
 expect_at 403 "$base_a" "$client_a" /b/ok
+wait_for_log "$replica_a" "gtfo: blocked $client_a for " ", path \"/b/ok\""
 expect_at 403 "$base_b" "$client_a" /b/ok
 expect_at 200 "$base_a" "$client_b" /a/marker
+wait_for_log "$replica_a" "gtfo: scan matched $client_b for \"/a/marker\", budget remaining 0"
 
 stored=$(docker exec "$redis_container" redis-cli -a "$redis_password" --no-auth-warning -n 3 \
     --scan --pattern 'gtfo-test:*' | wc -l | tr -d ' ')
@@ -202,6 +253,28 @@ if [ "$stored" -lt 1 ]; then
 fi
 check_no_fallback "$replica_a" "$replica_b"
 
+# Expire the existing ban, then re-ban the same client on replica B, which
+# logged the first ban, using another threshold path. The new ban must log even
+# though the previous block line is less than a minute old.
+echo 'Expiring the test ban to prove a new ban logs within the repeat interval'
+ban_keys=$(docker exec "$redis_container" redis-cli -a "$redis_password" --no-auth-warning -n 3 \
+    --scan --pattern 'gtfo-test:*:ban')
+ban_total=$(printf '%s\n' "$ban_keys" | sed '/^$/d' | wc -l | tr -d ' ')
+if [ "$ban_total" -ne 1 ]; then
+    echo "expected one Redis ban key, found $ban_total" >&2
+    exit 1
+fi
+ban_key=$(printf '%s\n' "$ban_keys" | sed -n '1p')
+docker exec "$redis_container" redis-cli -a "$redis_password" --no-auth-warning -n 3 \
+    EXPIRE "$ban_key" 0 >/dev/null
+
+expect_at 200 "$base_b" "$client_a" /b/marker
+wait_for_log "$replica_b" "gtfo: scan matched $client_a for \"/b/marker\", budget remaining 0"
+expect_at 403 "$base_b" "$client_a" /b/marker
+wait_for_log "$replica_b" "gtfo: blocked $client_a for " ", path \"/b/marker\""
+# The re-ban is the latest line from replica B, so its earlier repeat would show.
+expect_no_blocked "$replica_b" "$client_a" /b/ok
+
 echo 'Restarting both Traefik replicas with one ban and one pending scan'
 docker restart --timeout 1 "$replica_a" "$replica_b" >/dev/null
 base_a=http://$(docker port "$replica_a" 8100/tcp)
@@ -209,7 +282,9 @@ base_b=http://$(docker port "$replica_b" 8100/tcp)
 wait_ready "$base_a"
 wait_ready "$base_b"
 expect_at 403 "$base_a" "$client_b" /a/marker
+wait_for_log "$replica_a" "gtfo: blocked $client_b for " ", path \"/a/marker\""
 expect_at 403 "$base_b" "$client_a" /b/ok
+wait_for_log "$replica_b" "gtfo: blocked $client_a for " ", path \"/b/ok\""
 
 echo 'Stopping Redis to prove the runtime fallback'
 docker stop "$redis_container" >/dev/null

@@ -127,11 +127,19 @@ func TestTrackerBanPromotionAndExpiry(t *testing.T) {
 	m := testMiddleware(tr, 3, 10*time.Minute, time.Hour)
 	banned, pending := testKey("bans", 1), testKey("bans", 2)
 
+	var promoted scanResult
 	for i := 0; i < 3; i++ {
-		rejected(m, banned)
+		promoted = m.storage.recordScan(banned, m.threshold, m.window, m.blockDuration)
+	}
+	if !promoted.reject || !promoted.blocked || !promoted.newBlock || promoted.remaining != time.Hour {
+		t.Fatalf("new ban result at the current clock = %+v, want reject, blocked, new block, and 1h remaining", promoted)
 	}
 	if !blocked(tr, banned) {
 		t.Fatal("threshold client was not banned")
+	}
+	repeated := m.storage.recordScan(banned, m.threshold, m.window, m.blockDuration)
+	if !repeated.reject || !repeated.blocked || repeated.newBlock || repeated.remaining != time.Hour {
+		t.Fatalf("existing ban result at the same clock = %+v, want reject, blocked, no new block, and 1h remaining", repeated)
 	}
 	for i := 0; i < 2; i++ {
 		if rejected(m, pending) {

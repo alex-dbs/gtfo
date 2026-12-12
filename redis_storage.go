@@ -11,6 +11,8 @@ import (
 
 // redisScanScript records a scan against the sorted set of pending hits and the ban key.
 // KEYS: 1 scan history, 2 ban. ARGV: 1 threshold, 2 window milliseconds, 3 block milliseconds.
+// Replies with {reject, block state, remaining, budget}: block state is 0 for no block,
+// 1 for an existing ban, and 2 when this call creates the ban.
 const redisScanScript = `
 local banTTL = redis.call('PTTL', KEYS[2])
 if banTTL > 0 then
@@ -27,7 +29,7 @@ local count = redis.call('ZCARD', KEYS[1])
 if count + 1 >= tonumber(ARGV[1]) then
   redis.call('DEL', KEYS[1])
   redis.call('SET', KEYS[2], '1', 'PX', ARGV[3])
-  return {1, 1, tonumber(ARGV[3]), 0}
+  return {1, 2, tonumber(ARGV[3]), 0}
 end
 local suffix = count
 while true do
@@ -155,8 +157,9 @@ func parseScanReply(reply any) (scanResult, bool) {
 	}
 
 	result := scanResult{
-		reject:  numbers[0] != 0,
-		blocked: numbers[1] != 0,
+		reject:   numbers[0] != 0,
+		blocked:  numbers[1] != 0,
+		newBlock: numbers[1] == 2,
 	}
 	if result.blocked {
 		result.remaining = millisecondsDuration(numbers[2])
