@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"regexp/syntax"
 	"strings"
 	"sync/atomic"
@@ -123,9 +124,11 @@ func TestConfigFileExtensions(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{
-		".env", "app/aws.env", "credentials", "gcp_credentials", "cluster_credentials", "bedrock-credentials",
+		".env", "app/aws.env",
+		"credentials", "gcp_credentials", "cluster_credentials", "bedrock-credentials",
 		"secrets", "serviceAccountKey", "firebase-adminsdk", "google-services",
-		"aws", "azure", "vertex", "vertex-ai", "google-ai", "azure-openai", "sendgrid", "hubspot",
+		"gcp-sa", "google-key", "firebase-key", "gcp-key", "sa", "service-account", "apikeys",
+		"aws", "azure", "vertex", "vertex-ai", "google-ai", "azure-openai", "sendgrid", "hubspot", "vercel",
 		".claude/settings", ".mcp", "mcp", "opencode",
 	} {
 		for _, ext := range []string{".json", ".yml", ".yaml"} {
@@ -185,6 +188,72 @@ func TestDotlessRuleSelection(t *testing.T) {
 	}
 }
 
+func TestScanRulesMatchBuiltinRegexes(t *testing.T) {
+	rules, err := newScanRules(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	patterns := make([]*regexp.Regexp, 0, len(builtinScanRules))
+	for _, pattern := range builtinScanRules {
+		patterns = append(patterns, regexp.MustCompile(pattern))
+	}
+
+	paths := []string{
+		"", ".", "/", "/x", "/x/",
+		"/actuator/env", "/actuator/env/", "/actuator/environment",
+		"/bedrock-credentials", "/bedrock-credentials/", "/x/bedrock-credentials-extra",
+		"/.env", "/app/.env.json", "/app/.env_prod.php.backup12", "/app/.env_staging.save.3",
+		"/app/.env.example", "/.env.production.local",
+		"/a/b/c/.aws/credentials.backup12", "/a/b/c/.git/logs/HEAD",
+		"//.git/HEAD", "/.git//HEAD", "///.ssh//id_rsa", "/.ssh/id_ed25519.bak",
+		"/app/actuator/heapdump", "/app/actuator/heapdumpx",
+		"/用户/目录/.mcp.json", "/用户/目录/actuator/env", "/用户/文件.envx",
+		"/" + strings.Repeat("segment/", 128) + ".git/config",
+		"/" + strings.Repeat("segment/", 128) + "actuator/env",
+	}
+	for _, path := range paths {
+		want := false
+		for _, pattern := range patterns {
+			if pattern.MatchString(path) {
+				want = true
+				break
+			}
+		}
+		if got := rules.isScan(path); got != want {
+			t.Errorf("isScan(%q) = %t, direct builtin match = %t", path, got, want)
+		}
+	}
+}
+
+func TestRuleIndexMatchesRegexReference(t *testing.T) {
+	for _, tc := range []struct {
+		expr  string
+		paths []string
+	}{
+		{`needle`, []string{"/x/needle/y", "/x/nedle/y"}},
+		{`(foo)?(bar|baz)$`, []string{"foobar", "baz", "fooz"}},
+		{`\A/api/(v1|v2)$`, []string{"/api/v1", "/api/v3", "/prefix/api/v1"}},
+		{``, []string{"", "anything"}},
+		{`report[0-9]{2}$`, []string{"report42", "xreport08", "report4", "report42x"}},
+		{`(?i)secret$`, []string{"Secret", "xSECRET", "secretx"}},
+		{`token.*end$`, []string{"token--end", "xtoken--end", "token", "token--endless"}},
+		{`目录/秘密$`, []string{"/用户/目录/秘密", "/目录/秘密x", "/目录/秘"}},
+		{`/file[0-2]$`, []string{"/file2", "/x/file1", "/file3"}},
+		{`\x{FFFD}$`, []string{"/\xff", "/ok"}},
+		// Negating the full Unicode range creates an empty class and exercises the empty-class guard.
+		{`[^\x00-\x{10FFFF}]$`, []string{"", "/x"}},
+	} {
+		reference := regexp.MustCompile(tc.expr)
+		index := indexRules(map[string]string{"example": tc.expr})
+		for _, path := range tc.paths {
+			if got, want := index.matches(path, nil), reference.MatchString(path); got != want {
+				t.Errorf("index %q on %q = %t, regex = %t", tc.expr, path, got, want)
+			}
+		}
+	}
+}
+
 func TestRequiresDot(t *testing.T) {
 	tests := []struct {
 		pattern string
@@ -233,6 +302,10 @@ func TestConservativeBuiltinBoundaries(t *testing.T) {
 		{"/gemini.env", http.StatusForbidden},
 		{"/smtp.env", http.StatusForbidden},
 		{"/aws.env.json", http.StatusForbidden},
+		{"/.env.config", http.StatusForbidden},
+		{"/.env.production", http.StatusForbidden},
+		{"/docker-secrets.env", http.StatusForbidden},
+		{"/.env.config.bak", http.StatusNoContent},
 		{"/.env.vault", http.StatusForbidden},
 		{"/.git/HEAD", http.StatusForbidden},
 		{"/.git/config", http.StatusForbidden},
@@ -251,6 +324,9 @@ func TestConservativeBuiltinBoundaries(t *testing.T) {
 		{"/.pgpass", http.StatusForbidden},
 		{"/.htpasswd", http.StatusForbidden},
 		{"/.aws/credentials.bak", http.StatusForbidden},
+		{"/~/.aws/cli/cache", http.StatusForbidden},
+		{"/~/.aws/cli/cache/extra", http.StatusNoContent},
+		{"/%2f%2eaws%2fcredentials", http.StatusForbidden},
 		{"/web.config.bak", http.StatusForbidden},
 		{"/web.config~", http.StatusForbidden},
 		{"/.bash_history", http.StatusForbidden},
@@ -279,6 +355,20 @@ func TestConservativeBuiltinBoundaries(t *testing.T) {
 		{"/bedrock-credentials", http.StatusForbidden},
 		{"/app/bedrock-credentials", http.StatusForbidden},
 		{"/bedrock-credentials.json", http.StatusForbidden},
+		{"/bedrock/credentials", http.StatusForbidden},
+		{"/bedrock/credentials.bak", http.StatusNoContent},
+		{"/google-credentials.json", http.StatusForbidden},
+		{"/gcp-sa.json", http.StatusForbidden},
+		{"/app/gcp-sa.json", http.StatusForbidden},
+		{"/google-key.json", http.StatusForbidden},
+		{"/firebase-key.json", http.StatusForbidden},
+		{"/gcp-key.json", http.StatusForbidden},
+		{"/sa.json", http.StatusForbidden},
+		{"/service-account.json", http.StatusForbidden},
+		{"/apikeys.json", http.StatusForbidden},
+		{"/apikeys.jsonc", http.StatusNoContent},
+		{"/secrets.txt", http.StatusForbidden},
+		{"/secrets.txt.bak", http.StatusNoContent},
 		{"/secrets.yml", http.StatusForbidden},
 		{"/secrets.yaml", http.StatusForbidden},
 		{"/serviceAccountKey.json", http.StatusForbidden},
@@ -300,6 +390,10 @@ func TestConservativeBuiltinBoundaries(t *testing.T) {
 		{"/azure-openai.json", http.StatusForbidden},
 		{"/sendgrid.json", http.StatusForbidden},
 		{"/hubspot.yml", http.StatusForbidden},
+		{"/vercel.json", http.StatusForbidden},
+		{"/vercel.json.bak", http.StatusNoContent},
+		{"/.azure-pipelines.yml", http.StatusForbidden},
+		{"/.azure-pipelines.yml.bak", http.StatusNoContent},
 		{"/.mcp.json", http.StatusForbidden},
 		{"/mcp.json", http.StatusForbidden},
 		{"/opencode.json", http.StatusForbidden},
