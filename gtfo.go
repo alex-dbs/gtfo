@@ -242,7 +242,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := clientKey{m.name, ip}
 	if m.storage.hasEntries() {
 		if blocked, remaining := m.storage.isBlocked(key); blocked {
-			m.logger.block(key.ip, r.URL.Path, remaining, false)
+			m.logger.block(key.ip, r.URL.Path, remaining)
 			m.writeBlock(w)
 			return
 		}
@@ -250,16 +250,16 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if m.rules.isScan(r.URL.Path) {
 		result := m.storage.recordScan(key, m.threshold, m.window, m.blockDuration)
+		m.logger.scan(key.ip, r.URL.Path, result.budget)
 		if result.reject {
 			if result.blocked {
-				m.logger.block(key.ip, r.URL.Path, result.remaining, result.newBlock)
+				m.logger.block(key.ip, r.URL.Path, result.remaining)
 			} else {
 				log.Printf("gtfo: dropped scan from %s: tracker is full", key.ip)
 			}
 			m.writeBlock(w)
 			return
 		}
-		m.logger.scan(key.ip, r.URL.Path, result.budget)
 	}
 
 	m.next.ServeHTTP(w, r)

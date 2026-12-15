@@ -1066,6 +1066,8 @@ func TestLogsBudgetAndActiveBlock(t *testing.T) {
 	requireStatus(t, testRequest(h, "/health", "192.0.2.1:4", nil).Code, http.StatusForbidden, "blocked request")
 
 	want := "gtfo: scan matched 192.0.2.1 for \"/x.env\", budget remaining 1\n" +
+		"gtfo: scan matched 192.0.2.1 for \"/x.env\", budget remaining 0\n" +
+		"gtfo: scan matched 192.0.2.1 for \"/x.env\", budget remaining 0\n" +
 		"gtfo: blocked 192.0.2.1 for 1h0m0s, path \"/x.env\"\n" +
 		"gtfo: blocked 192.0.2.1 for 45m0s, path \"/health\"\n"
 	if got := out.String(); got != want {
@@ -1073,7 +1075,7 @@ func TestLogsBudgetAndActiveBlock(t *testing.T) {
 	}
 }
 
-func TestScanLogsAreLimitedPerIP(t *testing.T) {
+func TestEveryScanIsLogged(t *testing.T) {
 	now := time.Date(2026, 6, 7, 8, 9, 10, 0, time.UTC)
 	var calls atomic.Int32
 	h := testHandler(t, &Config{Threshold: 10, Window: "1m", BlockDuration: "1m"},
@@ -1091,18 +1093,20 @@ func TestScanLogsAreLimitedPerIP(t *testing.T) {
 	requireStatus(t, testRequest(h, "/e.env", "192.0.2.10:3", nil).Code, http.StatusNoContent, "scan at the interval")
 
 	want := "gtfo: scan matched 192.0.2.10 for \"/a.env\", budget remaining 8\n" +
+		"gtfo: scan matched 192.0.2.10 for \"/b.env\", budget remaining 7\n" +
 		"gtfo: scan matched 192.0.2.11 for \"/c.env\", budget remaining 8\n" +
+		"gtfo: scan matched 192.0.2.10 for \"/d.env\", budget remaining 6\n" +
 		"gtfo: scan matched 192.0.2.10 for \"/e.env\", budget remaining 7\n"
 	if got := out.String(); got != want {
 		t.Fatalf("log output =\n%q\nwant\n%q", got, want)
 	}
 }
 
-func TestNewBanAlwaysLogsAndResetsRepeatWindow(t *testing.T) {
+func TestBlockLogsAtMostOncePerMinute(t *testing.T) {
 	now := time.Date(2026, 6, 7, 8, 9, 10, 0, time.UTC)
 	var calls atomic.Int32
 	h := testHandler(t, &Config{Threshold: 1, Window: "1m", BlockDuration: "90s"},
-		"log-new-ban", func() time.Time { return now }, &calls)
+		"log-block-interval", func() time.Time { return now }, &calls)
 
 	out := captureLogs(t)
 	request := func(path string) {
@@ -1115,17 +1119,18 @@ func TestNewBanAlwaysLogsAndResetsRepeatWindow(t *testing.T) {
 	now = now.Add(time.Minute) // 60s after the first ban; 30s remain.
 	request("/probe")
 	now = now.Add(30 * time.Second) // The first ban expires at 90s.
-	request("/b.env")               // A new ban logs 30s after the previous block line.
+	request("/b.env")               // A new ban occurs 30s after the previous block log.
 	request("/health")
-	now = now.Add(30 * time.Second) // 60s after /probe, but only 30s after the new ban.
+	now = now.Add(30 * time.Second) // 60s after the /probe block log.
 	request("/health")
-	now = now.Add(30 * time.Second) // 60s after the new ban.
+	now = now.Add(30 * time.Second) // 30s after the last block log.
 	request("/health")
 
-	want := "gtfo: blocked 192.0.2.7 for 1m30s, path \"/a.env\"\n" +
+	want := "gtfo: scan matched 192.0.2.7 for \"/a.env\", budget remaining 0\n" +
+		"gtfo: blocked 192.0.2.7 for 1m30s, path \"/a.env\"\n" +
 		"gtfo: blocked 192.0.2.7 for 30s, path \"/probe\"\n" +
-		"gtfo: blocked 192.0.2.7 for 1m30s, path \"/b.env\"\n" +
-		"gtfo: blocked 192.0.2.7 for 30s, path \"/health\"\n"
+		"gtfo: scan matched 192.0.2.7 for \"/b.env\", budget remaining 0\n" +
+		"gtfo: blocked 192.0.2.7 for 1m0s, path \"/health\"\n"
 	if got := out.String(); got != want {
 		t.Fatalf("log output =\n%q\nwant\n%q", got, want)
 	}
