@@ -43,7 +43,7 @@ redis.call('PEXPIRE', KEYS[1], ARGV[2])
 return {0, 0, 0, tonumber(ARGV[1]) - count - 2}
 `
 
-// redisStorage keeps counters and bans in Redis and falls back to memory after the first failure.
+// redisStorage keeps counters and bans in Redis, using memory during outages.
 type redisStorage struct {
 	mu       sync.Mutex
 	client   *redisClient
@@ -72,12 +72,9 @@ func (s *redisStorage) isBlocked(key clientKey) (bool, time.Duration) {
 
 	_, ban := s.keys(key)
 	reply, err := s.client.do("PTTL", ban)
-	if err != nil {
-		return s.latchLocked().isBlocked(key)
-	}
 	ttl, ok := reply.(int64)
-	if !ok || ttl == -1 {
-		return s.latchLocked().isBlocked(key)
+	if err != nil || !ok || ttl == -1 {
+		return s.useMemoryLocked().isBlocked(key)
 	}
 	if ttl <= 0 {
 		return false, 0
@@ -107,13 +104,13 @@ func (s *redisStorage) recordScan(key clientKey, threshold int, window, blockDur
 
 	result, ok := parseScanReply(reply)
 	if err != nil || !ok {
-		return s.latchLocked().recordScan(key, threshold, window, blockDuration)
+		return s.useMemoryLocked().recordScan(key, threshold, window, blockDuration)
 	}
 	return result
 }
 
-// latchLocked switches the entry to memory. The caller holds the lock or owns the entry.
-func (s *redisStorage) latchLocked() *tracker {
+// useMemoryLocked starts one retry loop per shared Redis connection.
+func (s *redisStorage) useMemoryLocked() *tracker {
 	if s.fallback != nil {
 		return s.fallback
 	}
@@ -122,8 +119,27 @@ func (s *redisStorage) latchLocked() *tracker {
 		s.client = nil
 	}
 	s.fallback = newTracker()
-	log.Printf("gtfo: Redis storage failed; using MEMORY until Traefik restarts")
+	log.Print("gtfo: Redis storage failed; using MEMORY and retrying every minute")
+	go s.reconnect()
 	return s.fallback
+}
+
+func (s *redisStorage) reconnect() {
+	for {
+		time.Sleep(time.Minute)
+		// Keep serving requests from memory while Redis connects.
+		client, err := dialRedis(s.config)
+		if err != nil {
+			continue
+		}
+
+		s.mu.Lock()
+		s.client = client
+		s.fallback = nil
+		log.Print("gtfo: reconnected to Redis")
+		s.mu.Unlock()
+		return
+	}
 }
 
 func (s *redisStorage) keys(key clientKey) (scans, ban string) {

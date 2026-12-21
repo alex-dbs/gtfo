@@ -57,7 +57,7 @@ http:
 
 `redis.url` is required for Redis storage. Use `rediss://` for TLS. You can put credentials in the URL and the database number in its path. Do not add a query or fragment. `timeout` defaults to `1s`, and `keyPrefix` defaults to `traefik:gtfo`.
 
-If a Redis connection or command fails, GTFO logs the failure and uses memory until Traefik restarts.
+If GTFO cannot complete a Redis storage operation, it uses memory and retries the connection every minute. Once Redis responds to `PING`, GTFO switches back and discards the scan history and blocks held in memory.
 
 | Option             | Default | Meaning                                                        |
 | ------------------ | ------- | -------------------------------------------------------------- |
