@@ -9,11 +9,13 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-const fallbackWarning = "gtfo: Redis storage failed; using MEMORY until Traefik restarts"
+const fallbackWarning = "gtfo: Redis storage failed; using MEMORY"
 
 func TestStorageConfiguration(t *testing.T) {
 	t.Run("memory-ignores-redis", func(t *testing.T) {
@@ -341,7 +343,7 @@ func TestRedisFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("startup-failure-is-shared-and-permanent", func(t *testing.T) {
+	t.Run("startup-failure-is-shared", func(t *testing.T) {
 		address := reserveAddress(t)
 		config := fallbackConfig(t, "redis://default:hunter2@"+address+"/0", "fallback-startup", 2, "")
 
@@ -371,7 +373,51 @@ func TestRedisFallback(t *testing.T) {
 		requireScanStatus(t, third, client, "/a/ok", http.StatusForbidden, "benign request on the new handler")
 		requireScanStatus(t, first, client, "/b/ok", http.StatusForbidden, "existing ban on the first handler")
 		if commands := server.seenCommands(); len(commands) != 0 {
-			t.Fatalf("storage reconnected after a fallback: %v", commands)
+			t.Fatalf("new handler retried Redis before the first minute: %v", commands)
 		}
+	})
+}
+
+func TestRedisReconnect(t *testing.T) {
+	// Keep the TCP listener outside the virtual clock so Accept does not stall it.
+	var online atomic.Bool
+	server := startFakeRedis(t, func(conn net.Conn, args []string) error {
+		if !online.Load() {
+			return errFakeStop
+		}
+		switch args[0] {
+		case "PING":
+			_, err := conn.Write([]byte("+PONG\r\n"))
+			return err
+		case "PTTL":
+			_, err := conn.Write([]byte(":-2\r\n"))
+			return err
+		default:
+			return errFakeStop
+		}
+	})
+	config := fallbackConfig(t, server.url(0), "reconnect", 2, "")
+	synctest.Test(t, func(t *testing.T) {
+		const client = "192.0.2.102:1"
+		handler := fallbackHandler(t, config, "reconnect")
+		requireFallbackBan(t, handler, client, "first scan while Redis is down at startup")
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		requireCommands(t, server.seenCommands(), [][]string{{"PING"}, {"PING"}})
+		requireScanStatus(t, handler, client, "/a/ok", http.StatusForbidden, "ban after failed retry")
+
+		online.Store(true)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		requireCommands(t, server.seenCommands(), [][]string{{"PING"}, {"PING"}, {"PING"}})
+		requireScanStatus(t, handler, client, "/a/ok", http.StatusNoContent, "memory ban after reconnect")
+
+		online.Store(false)
+		requireFallbackBan(t, handler, client, "first scan after losing the connection again")
+		online.Store(true)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		requireScanStatus(t, handler, client, "/a/ok", http.StatusNoContent, "memory ban after second reconnect")
 	})
 }

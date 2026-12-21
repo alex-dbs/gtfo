@@ -76,7 +76,7 @@ func newRedisStorage(config *Config) (storage, error) {
 	client, err := dialRedis(normalized)
 	if err != nil {
 		entry.mu.Lock()
-		entry.latchLocked()
+		entry.useMemoryLocked()
 		entry.mu.Unlock()
 	} else {
 		entry.client = client

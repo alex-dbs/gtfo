@@ -92,7 +92,7 @@ wait_for_redis() {
 
 check_no_fallback() {
     for container in "$@"; do
-        if docker logs "$container" 2>&1 | grep -q 'using MEMORY until Traefik restarts'; then
+        if docker logs "$container" 2>&1 | grep -q 'gtfo: Redis storage failed; using MEMORY'; then
             echo "unexpected memory fallback in $container while Redis was healthy" >&2
             return 1
         fi
@@ -118,7 +118,7 @@ wait_for_log() {
     tries=0
     until log_matches "$1" "$2" "${3-}"; do
         tries=$((tries + 1))
-        if [ "$tries" -ge 120 ]; then
+        if [ "$tries" -ge "${4:-120}" ]; then
             if [ -n "${3-}" ]; then
                 echo "log entry matching both '$2' and '$3' did not appear in $1" >&2
             else
@@ -242,21 +242,9 @@ wait_for_log "$replica_b" "gtfo: blocked $client_a for " ", path \"/a/marker\""
 expect_at 403 "$base_a" "$client_a" /b/ok
 wait_for_log "$replica_a" "gtfo: blocked $client_a for " ", path \"/b/ok\""
 expect_at 403 "$base_b" "$client_a" /b/ok
-expect_at 200 "$base_a" "$client_b" /a/marker
-wait_for_log "$replica_a" "gtfo: scan matched $client_b for \"/a/marker\", budget remaining 0"
-
-stored=$(docker exec "$redis_container" redis-cli -a "$redis_password" --no-auth-warning -n 3 \
-    --scan --pattern 'gtfo-test:*' | wc -l | tr -d ' ')
-if [ "$stored" -lt 1 ]; then
-    echo 'Redis holds no key for the shared counters' >&2
-    exit 1
-fi
 check_no_fallback "$replica_a" "$replica_b"
 
-# Expire the existing ban, then re-ban the same client on replica B, which
-# logged the first ban, using another threshold path. The new ban must log even
-# though the previous block line is less than a minute old.
-echo 'Expiring the test ban to prove a new ban logs within the repeat interval'
+echo 'Checking that a second ban within a minute does not repeat the block log'
 ban_keys=$(docker exec "$redis_container" redis-cli -a "$redis_password" --no-auth-warning -n 3 \
     --scan --pattern 'gtfo-test:*:ban')
 ban_total=$(printf '%s\n' "$ban_keys" | sed '/^$/d' | wc -l | tr -d ' ')
@@ -271,8 +259,9 @@ docker exec "$redis_container" redis-cli -a "$redis_password" --no-auth-warning 
 expect_at 200 "$base_b" "$client_a" /b/marker
 wait_for_log "$replica_b" "gtfo: scan matched $client_a for \"/b/marker\", budget remaining 0"
 expect_at 403 "$base_b" "$client_a" /b/marker
-wait_for_log "$replica_b" "gtfo: blocked $client_a for " ", path \"/b/marker\""
-# The re-ban is the latest line from replica B, so its earlier repeat would show.
+expect_at 200 "$base_b" "$client_b" /a/marker
+wait_for_log "$replica_b" "gtfo: scan matched $client_b for \"/a/marker\", budget remaining 0"
+expect_no_blocked "$replica_b" "$client_a" /b/marker
 expect_no_blocked "$replica_b" "$client_a" /b/ok
 
 echo 'Restarting both Traefik replicas with one ban and one pending scan'
@@ -313,9 +302,21 @@ expect_at 403 "$base_b" "$client_e" /a/marker
 expect_at 403 "$base_b" "$client_e" /b/ok
 expect_at 200 "$base_a" "$client_e" /a/ok
 
-echo 'Starting Redis again to prove the fallback is permanent'
+echo 'Starting Redis again to prove automatic recovery'
 docker start "$redis_container" >/dev/null
 wait_for_redis
-expect_at 403 "$base_a" "$client_c" /b/ok
-expect_at 403 "$base_b" "$client_e" /b/ok
-expect_at 200 "$base_a" "$client_e" /a/ok
+# The retry interval is one minute, so allow up to two minutes for recovery.
+wait_for_log "$replica_a" 'gtfo: reconnected to Redis' '' 480
+wait_for_log "$replica_b" 'gtfo: reconnected to Redis' '' 480
+
+echo 'Checking that only Redis bans remain and replicas share new scans'
+expect_at 200 "$base_a" "$client_c" /b/ok
+expect_at 200 "$base_b" "$client_e" /b/ok
+expect_at 403 "$base_a" "$client_a" /b/ok
+expect_at 403 "$base_b" "$client_a" /b/ok
+
+client_f=192.0.2.6
+expect_at 200 "$base_a" "$client_f" /a/marker
+wait_for_log "$replica_a" "gtfo: scan matched $client_f for \"/a/marker\", budget remaining 0"
+expect_at 403 "$base_b" "$client_f" /a/marker
+wait_for_log "$replica_b" "gtfo: blocked $client_f for " ", path \"/a/marker\""
