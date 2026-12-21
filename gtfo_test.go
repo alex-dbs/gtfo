@@ -125,7 +125,7 @@ func TestConfigFileExtensions(t *testing.T) {
 	}
 	for _, name := range []string{
 		".env", "app/aws.env",
-		"credentials", "gcp_credentials", "cluster_credentials", "bedrock-credentials",
+		"credentials", "app/credentials", "gcp_credentials", "cluster_credentials", "bedrock-credentials",
 		"secrets", "serviceAccountKey", "firebase-adminsdk", "google-services",
 		"gcp-sa", "google-key", "firebase-key", "gcp-key", "sa", "service-account", "apikeys",
 		"aws", "azure", "vertex", "vertex-ai", "google-ai", "azure-openai", "sendgrid", "hubspot", "vercel",
@@ -136,6 +136,19 @@ func TestConfigFileExtensions(t *testing.T) {
 			if !rules.isScan(path) {
 				t.Errorf("missed scan path %q", path)
 			}
+		}
+	}
+	for _, tt := range []struct {
+		path string
+		want bool
+	}{
+		{"/types/credentials.json", false},
+		{"/app/types/credentials.json", false},
+		{"/types/credentials.yaml", true},
+		{"/types//credentials.json", true},
+	} {
+		if got := rules.isScan(tt.path); got != tt.want {
+			t.Errorf("isScan(%q) = %t, want %t", tt.path, got, tt.want)
 		}
 	}
 }
@@ -201,6 +214,8 @@ func TestScanRulesMatchBuiltinRegexes(t *testing.T) {
 
 	paths := []string{
 		"", ".", "/", "/x", "/x/",
+		"/credentials.json", "/app/credentials.json", "/types/credentials.json",
+		"/app/types/credentials.json", "/types/credentials.yaml", "/types//credentials.json",
 		"/actuator/env", "/actuator/env/", "/actuator/environment",
 		"/bedrock-credentials", "/bedrock-credentials/", "/x/bedrock-credentials-extra",
 		"/.env", "/app/.env.json", "/app/.env_prod.php.backup12", "/app/.env_staging.save.3",

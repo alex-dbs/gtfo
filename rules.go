@@ -12,6 +12,8 @@ const (
 	envProfiles  = `([._-](local|dev(elopment)?|prod(uction)?|preprod|prd|stage|staging|test(ing)?|qa|uat|live|ci|docker|compose|server|aws|mail|openai|anthropic))*`
 	backupSuffix = `([._-](bak|back|backup[0-9]*|copy|old|orig|save(\.[0-9]+)?|swp|tmp)|~)`
 	configSuffix = `\.(json|ya?ml)`
+	// Go regex has no negative lookahead, so match every path component except "types".
+	pathComponentExceptTypes = `(?:[^/]{1,4}|[^t/][^/]*|t[^y/][^/]*|ty[^p/][^/]*|typ[^e/][^/]*|type[^s/][^/]*|types[^/][^/]*)`
 )
 
 var builtinScanRules = map[string]string{
@@ -24,11 +26,13 @@ var builtinScanRules = map[string]string{
 	"shell-files":      `/\.(bash_history|bashrc|profile|zsh_history|zshrc)$`,
 	// Not backupSuffix: adds .txt, rejects ~, copy, and orig forms.
 	"php-backups": `/(index|database|settings|configuration|config\.inc)\.php[._-](bak|old|save|txt)$`,
-	"cloud-credentials": `/(bedrock/credentials|bedrock-credentials|` +
-		`(firebase-adminsdk|google-services|serviceAccountKey|service-account|sa|` +
-		`apikeys|gcp-sa|gcp-key|google-key|firebase-key|secrets|[a-z0-9_-]*credentials)` +
+	"cloud-credentials": `(?:/(bedrock/credentials|bedrock-credentials)|/(` +
+		`firebase-adminsdk|google-services|serviceAccountKey|service-account|sa|` +
+		`apikeys|gcp-sa|gcp-key|google-key|firebase-key|secrets|[a-z0-9_-]+credentials)` +
 		configSuffix +
-		`|secrets\.txt)$`,
+		`|/credentials\.ya?ml|^/(?:(?:[^/]+/)*(?:` +
+		pathComponentExceptTypes +
+		`/|/+))?credentials\.json|/secrets\.txt)$`,
 	"cloud-config": `/(\.aws/config|s3\.(key|secret)|` +
 		`(\.azure-pipelines|aws-bedrock|amplify|serverless|sam-template)\.ya?ml|` +
 		`(aws|azure|vertex(-ai)?|google-ai|azure-openai|sendgrid|hubspot|vercel)` +
